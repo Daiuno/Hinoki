@@ -143,7 +143,7 @@ bool initialize(const fs::path &storage_path) {
         fs::create_directories(root_paths.get_shared_path() / "textures");
 
         crash::init(storage_path.string());
-        // No console on iOS: the log goes to vita3k.log only, sparing a write per line
+        // iOS logs go to stderr (the Xcode console), not vita3k.log.
         if (logging::init(root_paths, false) != Success)
             return false;
 

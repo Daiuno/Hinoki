@@ -87,7 +87,7 @@ struct EmulatorSettings: Codable {
     var asyncShaders: Bool = true
     var motion: Bool = true
     var surfaceSync: Bool = false
-    var showCompileShaders: Bool = true
+    var showCompileShaders: Bool = false
     var shaderCache: Bool = true
     var importTextures: Bool = false
     var sysButton: Int = 1

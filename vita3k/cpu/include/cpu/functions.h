@@ -127,5 +127,19 @@ std::size_t ios_jit_lend_size();
 // FPCR). Faster, and almost always invisible. Applies to threads created afterwards.
 void set_ios_fast_cpu(bool enabled);
 void set_ios_accurate_cpu(bool enabled);
+bool get_ios_fast_cpu();
+bool get_ios_accurate_cpu();
 #endif
 CPUState *get_current_cpu_state();
+
+// How guest code runs. Applies to threads created afterwards.
+enum class CPUBackend : uint8_t {
+    // Dynarmic JIT (needs executable memory)
+    Dynarmic,
+    // Threaded interpreter over Dynarmic's IR (no JIT); only on arm64 builds with clang
+    Interpreter,
+};
+void set_cpu_backend(CPUBackend backend);
+CPUBackend get_cpu_backend();
+// Whether this build has the interpreter
+bool cpu_interpreter_available();

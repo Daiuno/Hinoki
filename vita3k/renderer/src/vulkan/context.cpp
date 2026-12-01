@@ -309,6 +309,7 @@ void VKContext::start_recording(bool first_in_scene) {
     prerender_cmd.begin(begin_info);
 
     is_recording = true;
+    state.open_recording = this;
 
     // set all the dynamic state here
     render_cmd.setViewport(0, viewport);
@@ -661,6 +662,8 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
     render_cmd = nullptr;
     prerender_cmd = nullptr;
     is_recording = false;
+    if (state.open_recording == this)
+        state.open_recording = nullptr;
 
     if (!submit)
         return;
@@ -711,6 +714,19 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
         }
     }
     visibility_sync_ranges.clear();
+}
+
+void flush_open_recording(VKState &state) {
+    VKContext *context = state.open_recording;
+    if (!context || !context->is_recording)
+        return;
+    // The guest is waiting on a result that is still in this command buffer.
+    LOG_INFO("Renderer: submitting the open scene while the game is not presenting");
+    const SceGxmNotification empty = { Ptr<uint32_t>(0), 0 };
+    context->stop_recording(empty, empty, true);
+    if (context->render_target)
+        context->start_recording();
+    context->scene_timestamp++;
 }
 
 void VKContext::check_for_macroblock_change(bool is_draw) {

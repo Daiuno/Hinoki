@@ -21,10 +21,13 @@
 #include <renderer/state.h>
 #include <renderer/types.h>
 
+#include <renderer/vulkan/functions.h>
 #include <renderer/vulkan/types.h>
 
 #include <config/state.h>
+#include <util/log.h>
 #include <display/state.h>
+#include <gxm/state.h>
 #include <functional>
 #include <overlay/display_manager.h>
 #include <overlay/shader_precompile_progress.h>
@@ -35,7 +38,9 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <system_error>
 #include <thread>
+#include <vector>
 
 #include <atomic>
 #include <chrono>
@@ -333,7 +338,68 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState 
         }
 #endif
 
+#if defined(VITA3K_PLATFORM_IOS)
+        // While a game sits on its splash, this says whether the renderer is still presenting or blocked
+        // inside the command wait. Guest threads report their own PC separately.
+        {
+            static auto last_note = std::chrono::steady_clock::now();
+            static uint32_t frames = 0;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_note >= std::chrono::seconds(2)) {
+                const int64_t age = steady_ms() - last_game_frame_ms.load(std::memory_order_relaxed);
+                LOG_INFO("Renderer: {} frames in the last 2 s, last game frame {} ms ago, paused {}",
+                    frames, age, state.paused.load(std::memory_order_relaxed));
+                frames = 0;
+                last_note = now;
+            }
+            const auto wait_started = std::chrono::steady_clock::now();
+            process_batches(state, state.features, mem, config, 500);
+            const auto waited = std::chrono::steady_clock::now() - wait_started;
+            if (waited >= std::chrono::milliseconds(1500))
+                LOG_INFO("Renderer: command wait took {} ms", std::chrono::duration_cast<std::chrono::milliseconds>(waited).count());
+            frames++;
+            // One submit per stall. The splash thread is waiting on draws still in the open command buffer.
+            static bool flushed_this_stall = false;
+            if (state.should_display) {
+                flushed_this_stall = false;
+            } else {
+                const int64_t last_frame = last_game_frame_ms.load(std::memory_order_relaxed);
+                const int64_t age = steady_ms() - last_frame;
+                if (!flushed_this_stall && last_frame != 0 && age > 800) {
+                    if (auto *vk = dynamic_cast<vulkan::VKState *>(&state))
+                        vulkan::flush_open_recording(*vk);
+                    // Nothing is queued, so a later command will not signal these. The guest still
+                    // waits on the timestamp it already reserved (the splash thread's job fence).
+                    if (state.command_buffer_queue.size() == 0) {
+                        std::vector<SceGxmSyncObject *> pending;
+                        {
+                            std::lock_guard<std::mutex> lock(gxm.sync_objects_mutex);
+                            pending.assign(gxm.sync_objects.begin(), gxm.sync_objects.end());
+                        }
+                        int released = 0;
+                        for (SceGxmSyncObject *sync : pending) {
+                            if (!sync || sync->being_deleted)
+                                continue;
+                            const uint32_t ahead = sync->timestamp_ahead.load(std::memory_order_acquire);
+                            const uint32_t current = sync->timestamp_current.load(std::memory_order_acquire);
+                            if (current >= ahead)
+                                continue;
+                            try {
+                                subject_done(sync, ahead);
+                                released++;
+                            } catch (const std::system_error &) {
+                            }
+                        }
+                        if (released)
+                            LOG_INFO("Renderer: released {} GPU sync object(s) while the game is not presenting", released);
+                    }
+                    flushed_this_stall = true;
+                }
+            }
+        }
+#else
         process_batches(state, state.features, mem, config, 500);
+#endif
 
         if (state.paused.load(std::memory_order_relaxed) && !config.current_config.v_sync)
             std::this_thread::sleep_for(std::chrono::milliseconds(16));

@@ -19,6 +19,9 @@
 #include <cpu/functions.h>
 #include <cpu/impl/dynarmic_cpu.h>
 #include <cpu/impl/interface.h>
+#if defined(VITA3K_HAS_CPU_INTERPRETER)
+#include <cpu/impl/interp_cpu.h>
+#endif
 #include <cpu/state.h>
 #include <mem/ptr.h>
 #include <util/log.h>
@@ -27,10 +30,61 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
+
+bool cpu_interpreter_available() {
+#if defined(VITA3K_HAS_CPU_INTERPRETER)
+    return true;
+#else
+    return false;
+#endif
+}
+
+static CPUBackend default_cpu_backend() {
+    // V3K_CPU_BACKEND=interpreter|dynarmic overrides the build's default
+    if (const char *env = std::getenv("V3K_CPU_BACKEND")) {
+        if (!std::strcmp(env, "interpreter") || !std::strcmp(env, "interp"))
+            return cpu_interpreter_available() ? CPUBackend::Interpreter : CPUBackend::Dynarmic;
+        if (!std::strcmp(env, "dynarmic") || !std::strcmp(env, "jit"))
+            return CPUBackend::Dynarmic;
+    }
+#if defined(VITA3K_HAS_CPU_INTERPRETER) && defined(VITA3K_DEFAULT_CPU_INTERPRETER)
+    return CPUBackend::Interpreter;
+#else
+    return CPUBackend::Dynarmic;
+#endif
+}
+
+static std::atomic<CPUBackend> &cpu_backend_setting() {
+    static std::atomic<CPUBackend> backend{ default_cpu_backend() };
+    return backend;
+}
+
+void set_cpu_backend(CPUBackend backend) {
+    if (backend == CPUBackend::Interpreter && !cpu_interpreter_available()) {
+        LOG_WARN("CPU interpreter not in this build: guest code keeps running on Dynarmic");
+        backend = CPUBackend::Dynarmic;
+    }
+    if (cpu_backend_setting().exchange(backend) != backend)
+        LOG_INFO("CPU backend: {}", backend == CPUBackend::Interpreter ? "interpreter (no JIT)" : "Dynarmic JIT");
+}
+
+CPUBackend get_cpu_backend() {
+    return cpu_backend_setting().load(std::memory_order_relaxed);
+}
+
+static std::unique_ptr<CPUInterface> make_cpu(CPUState *state, CPUBackend backend, std::size_t processor_id, bool cpu_opt) {
+#if defined(VITA3K_HAS_CPU_INTERPRETER)
+    if (backend == CPUBackend::Interpreter)
+        return std::make_unique<InterpCPU>(state, processor_id, cpu_opt);
+#endif
+    return std::make_unique<DynarmicCPU>(state, processor_id, cpu_opt);
+}
 
 // JIT reuse. Some games start and end threads all the time (one game made almost a thousand in a
 // session): each new thread built a new JIT (a few ms, serialized, and on iOS a code cache from the
@@ -99,8 +153,10 @@ static CPUStatePtr take_pooled_cpu(bool cpu_opt, SceUID thread_id, std::size_t p
     PooledCpu entry;
     {
         const std::lock_guard lock(cpu_pool_mutex);
+        const auto backend = static_cast<uint8_t>(get_cpu_backend());
         const auto it = std::ranges::find_if(cpu_pool, [&](const PooledCpu &pooled) {
-            return pooled.state->mem == &mem && pooled.state->cpu_opt == cpu_opt && pooled.state->cpu->processor_id() == processor_id;
+            return pooled.state->mem == &mem && pooled.state->cpu_opt == cpu_opt && pooled.state->cpu_backend == backend
+                && pooled.state->cpu->processor_id() == processor_id;
         });
         if (it == cpu_pool.end())
             return CPUStatePtr();
@@ -135,6 +191,8 @@ CPUStatePtr init_cpu(bool cpu_opt, SceUID thread_id, std::size_t processor_id, M
     state->mem = &mem;
     state->thread_id = thread_id;
     state->cpu_opt = cpu_opt;
+    const CPUBackend backend = get_cpu_backend();
+    state->cpu_backend = static_cast<uint8_t>(backend);
     state->pool_epoch = pool_epoch.load();
     state->code_generation = guest_code_generation.load(std::memory_order_relaxed);
 
@@ -143,11 +201,11 @@ CPUStatePtr init_cpu(bool cpu_opt, SceUID thread_id, std::size_t processor_id, M
     }
 
     try {
-        state->cpu = std::make_unique<DynarmicCPU>(state.get(), processor_id, cpu_opt);
+        state->cpu = make_cpu(state.get(), backend, processor_id, cpu_opt);
     } catch (const std::exception &) {
         // No code cache left (iOS): the JITs kept for reuse hold some, give them back and try again
         flush_cpu_pool();
-        state->cpu = std::make_unique<DynarmicCPU>(state.get(), processor_id, cpu_opt);
+        state->cpu = make_cpu(state.get(), backend, processor_id, cpu_opt);
     }
     state->initial_context = state->cpu->save_context();
 

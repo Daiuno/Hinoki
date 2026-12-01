@@ -33,6 +33,7 @@
 #include <spdlog/sinks/android_sink.h>
 #else
 #include <spdlog/sinks/stdout_color_sinks.h>
+#include <spdlog/sinks/stdout_sinks.h>
 #endif
 
 #include <chrono>
@@ -111,6 +112,15 @@ void set_log_callback(std::function<void(std::string, int)> cb) {
 
 ExitCode init(const Root &root_paths, bool use_stdout) {
     sinks.clear();
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    // The host reads the Xcode console. A file sink stops the game thread on each flush.
+    (void)root_paths;
+    (void)use_stdout;
+    sinks.push_back(std::make_shared<spdlog::sinks::stderr_sink_mt>());
+    sinks.push_back(std::make_shared<callback_sink_mt>());
+    rebuild_default_logger();
+    spdlog::flush_on(spdlog::level::info);
+#else
     if (use_stdout)
 #ifdef __ANDROID__
         sinks.push_back(std::make_shared<spdlog::sinks::android_sink_mt>("Vita3K"));
@@ -124,6 +134,7 @@ ExitCode init(const Root &root_paths, bool use_stdout) {
 
     if (add_sink(root_paths.get_log_path() / LOG_FILE_NAME) != Success)
         return InitConfigFailed;
+#endif
 
     spdlog::set_error_handler([](const std::string &msg) {
         std::cerr << "spdlog error: " << msg << std::endl;
@@ -139,14 +150,6 @@ ExitCode init(const Root &root_paths, bool use_stdout) {
 #ifdef __ANDROID__
     // needed, otherwise the log file contains nothing
     spdlog::flush_on(spdlog::level::trace);
-#elif defined(__APPLE__) && TARGET_OS_IPHONE
-    // iOS: write critical lines at once, everything else at least every second. Errors were written
-    // at once too, but games log them in bursts during normal play (FIFA 15: dozens of missing files
-    // and audio decode errors while streaming), and each one stopped a game thread for a disk write.
-    // Crashes log critical lines and the crash handlers flush, so the lines before a crash still
-    // reach the file.
-    spdlog::flush_on(spdlog::level::critical);
-    spdlog::flush_every(std::chrono::seconds(1));
 #endif
 
     std::call_once(s_terminate_handler_once, []() {
@@ -158,7 +161,23 @@ ExitCode init(const Root &root_paths, bool use_stdout) {
     return Success;
 }
 
+namespace {
+std::atomic<bool> output_on{ false };
+}
+
+void set_output_enabled(bool enabled) {
+    output_on.store(enabled, std::memory_order_relaxed);
+    spdlog::set_level(enabled ? spdlog::level::info : spdlog::level::off);
+}
+
+bool output_enabled() {
+    return output_on.load(std::memory_order_relaxed);
+}
+
 void set_level(spdlog::level::level_enum log_level) {
+    // A config load must not turn the console back on after the host switched it off.
+    if (!output_on.load(std::memory_order_relaxed))
+        log_level = spdlog::level::off;
     spdlog::set_level(log_level);
 }
 
@@ -199,6 +218,8 @@ void rebuild_default_logger() {
 #endif
     spdlog::set_default_logger(std::move(logger));
     spdlog::set_pattern(LOG_PATTERN);
+    if (!output_on.load(std::memory_order_relaxed))
+        spdlog::set_level(spdlog::level::off);
 }
 
 // log exceptions and flush log file on exceptions

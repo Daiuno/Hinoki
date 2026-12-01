@@ -70,6 +70,16 @@ bool is_protecting(MemState &state, Address addr, MemPerm *perm = nullptr);
 bool is_valid_addr(const MemState &state, Address addr);
 bool is_valid_addr_range(const MemState &state, Address start, Address end);
 bool handle_access_violation(MemState &state, uint8_t *addr, bool write) noexcept;
+// Open a protected or not-yet-committed page before a raw host load or store.
+void prepare_guest_access(MemState &state, Address addr, uint32_t size, bool write);
+// An HLE copy wrote [addr, addr + size). Guest stores notify the texture cache by faulting;
+// a host memcpy does not, so a large texture stays on the first upload (black video frames).
+void notify_protected_write(MemState &state, Address addr, uint32_t size);
+// Keep the last finished picture for this guest address. The renderer uploads that copy:
+// the live buffer is already being overwritten by the next decode.
+void publish_frame_snapshot(uint32_t address, const uint8_t *data, uint32_t size);
+bool frame_snapshot_generation(uint32_t address, uint32_t size, uint64_t &generation);
+bool copy_frame_snapshot(uint32_t address, uint32_t size, uint8_t *dest);
 // The last memory access no handler could explain (0 if none): crash reports name it, since the
 // signal that ends the app afterwards no longer carries it. guest_address is 0 when outside guest memory.
 void last_unhandled_access(uintptr_t &host_address, uint32_t &guest_address, bool &write) noexcept;

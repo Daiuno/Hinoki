@@ -19,6 +19,7 @@
 
 #include <codec/state.h>
 #include <kernel/state.h>
+#include <mem/functions.h>
 #include <util/lock_and_find.h>
 
 #include <util/tracy.h>
@@ -228,10 +229,15 @@ EXPORT(int, sceAvcdecDecode, SceAvcdecCtrl *decoder, const SceAvcdecAu *au, SceA
     decoder_info->configure(&options);
     const auto send = decoder_info->send(au->es.pBuf.cast<uint8_t>().get(emuenv.mem), au->es.size);
     decoder_info->set_res(pPicture->frame.frameWidth, pPicture->frame.frameHeight);
-    if (send && decoder_info->receive(output)) {
+    const bool got = send && decoder_info->receive(output);
+    if (got) {
         decoder_info->get_res(pPicture->frame.horizontalSize, pPicture->frame.verticalSize);
         decoder_info->get_pts(pPicture->info.pts.upper, pPicture->info.pts.lower);
         picture->numOfOutput++;
+        const uint32_t bytes = pPicture->frame.frameWidth * pPicture->frame.frameHeight * 3 / 2;
+        notify_protected_write(emuenv.mem, pPicture->frame.pPicture[0].address(), bytes);
+        if (output && bytes)
+            publish_frame_snapshot(pPicture->frame.pPicture[0].address(), output, bytes);
     }
 
     decoder_info->is_stopped = false;

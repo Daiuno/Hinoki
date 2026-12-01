@@ -74,7 +74,9 @@ ThreadState::ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUState
     , mem(mem)
     , priority(this->init_priority)
     , affinity_mask(affinity_mask) {
-    memset(stack.get_ptr<void>().get(mem), 0xff, this->stack_size);
+    // A new Vita stack comes from zeroed pages. 0xff is a libult tagged pointer (low bit set,
+    // value -1): unread slots then fail "expected NULL" asserts and never look empty.
+    memset(stack.get_ptr<void>().get(mem), 0, this->stack_size);
     memset(tls.get_ptr<void>().get(mem), 0, KERNEL_TLS_SIZE + kernel.tls_msize);
 
     tls_slot(TLS_THREAD_ID) = id;
@@ -399,14 +401,17 @@ WaitResult ThreadState::wait_for_signal(SceUInt32 *timeout, bool callbacks) {
 }
 
 SceInt32 ThreadState::send_signal() {
+    bool already = false;
     {
         const std::lock_guard<std::mutex> lock(mutex);
-        if (signal_pending)
-            return SCE_KERNEL_ERROR_ALREADY_SENT;
+        already = signal_pending;
         signal_pending = true;
     }
+    // A second signal used to return without waking. The pending bit stays set, but the
+    // waiter can already be inside wait() with wake_pending consumed, and then it sleeps
+    // through the signal that was supposed to release it.
     wake();
-    return SCE_KERNEL_OK;
+    return already ? SCE_KERNEL_ERROR_ALREADY_SENT : SCE_KERNEL_OK;
 }
 
 ThreadStatus ThreadState::get_status() const {

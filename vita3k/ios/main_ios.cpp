@@ -493,7 +493,7 @@ int main(int argc, char *argv[]) {
                 ios::extras::frame(*emuenv); },
         };
         // The GPU failing over and over (MoltenVK device lost) ends the game instead of freezing it
-        renderer::vulkan::device_lost_count() = 0;
+        renderer::vulkan::reset_device_lost();
         renderer::vulkan::on_persistent_device_lost() = +[] { v3k_pad_request_exit(); };
         thermal::keep_cool() = ios::keep_cool_enabled();
         // read by the renderer when the game starts (PVRTC sampled by the GPU, or decompressed)
@@ -527,7 +527,7 @@ int main(int argc, char *argv[]) {
         g_session = nullptr;
         g_user_paused = false;
         renderer::vulkan::on_persistent_device_lost() = nullptr;
-        const uint32_t gpu_errors = renderer::vulkan::device_lost_count();
+        const bool gpu_gave_up = renderer::vulkan::device_lost_persistent().load();
         ios::crash::session_ended();
         v3k_pad_clear_quit_request();
         LOG_INFO("{} exited with code {}, {} free JIT caches", title_id, result, ios::jit_pool_available());
@@ -537,7 +537,7 @@ int main(int argc, char *argv[]) {
         if (const std::size_t released = trim_ios_jit_code_cache_pool())
             LOG_INFO("JIT: gave {} MiB of code cache memory back to iOS after the game", released / (1024 * 1024));
 #endif
-        if (gpu_errors >= renderer::vulkan::PERSISTENT_DEVICE_LOST_ERRORS) {
+        if (gpu_gave_up) {
             // GPU memory mapping lets shaders read game memory directly, which is the usual way a
             // Vita game can fault the GPU: turn it off for this game and say so
             std::string message = fmt::format("The GPU stopped responding while {} was running, so the game was closed.", title_id);

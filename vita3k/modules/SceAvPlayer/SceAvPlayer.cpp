@@ -20,6 +20,7 @@
 #include <codec/state.h>
 #include <io/functions.h>
 #include <kernel/state.h>
+#include <mem/functions.h>
 
 #include <util/lock_and_find.h>
 #include <util/log.h>
@@ -96,6 +97,9 @@ struct PlayerInfoState {
 
     bool do_loop = false;
     bool paused = false;
+    // Set once a decoded picture has been copied into a ring buffer. Before that the ring is
+    // uninitialized and must not be reported as a frame.
+    bool has_video_frame = false;
 
     uint64_t last_frame_time = 0;
     SceAvPlayerMemoryAllocator memory_allocator;
@@ -390,41 +394,61 @@ EXPORT(bool, sceAvPlayerGetVideoData, SceUID player_handle, SceAvPlayerFrameInfo
         return false;
     }
 
-    Ptr<uint8_t> buffer;
-
-    DecoderSize size = player_info->player.get_size();
+    if (player_info->paused && REJECT_DATA_ON_PAUSE)
+        return false;
 
     uint64_t framerate = player_info->player.get_framerate_microseconds();
+    if (framerate == 0 || framerate > 1000000)
+        framerate = 33333;
 
-    // needs new frame
-    if (player_info->last_frame_time + framerate < current_time()) {
-        if (CATCHUP_VIDEO_PLAYBACK)
-            player_info->last_frame_time += framerate;
-        else
-            player_info->last_frame_time = current_time();
-
-        if (player_info->paused) {
-            if (REJECT_DATA_ON_PAUSE)
-                return false;
-            else
-                buffer = get_buffer(player_info, MediaType::VIDEO, emuenv.mem, H264DecoderState::buffer_size(size), false);
-        } else {
-            buffer = get_buffer(player_info, MediaType::VIDEO, emuenv.mem, H264DecoderState::buffer_size(size), true);
-
-            std::vector<uint8_t> data = player_info->player.receive_video();
-            std::memcpy(buffer.get(emuenv.mem), data.data(), data.size());
-        }
-    } else {
-        buffer = get_buffer(player_info, MediaType::VIDEO, emuenv.mem, H264DecoderState::buffer_size(size), false);
+    const bool due = !player_info->has_video_frame || player_info->last_frame_time + framerate < current_time();
+    if (!due) {
+        DecoderSize size = player_info->player.get_size();
+        frame_info->timestamp = player_info->player.last_timestamp;
+        frame_info->stream_details.video.width = size.width;
+        frame_info->stream_details.video.height = size.height;
+        frame_info->stream_details.video.aspect_ratio = size.height ? static_cast<float>(size.width) / static_cast<float>(size.height) : 0;
+        strcpy(frame_info->stream_details.video.language, "ENG");
+        frame_info->data = get_buffer(player_info, MediaType::VIDEO, emuenv.mem, H264DecoderState::buffer_size(size), false);
+        return true;
     }
-    // TODO: catch eof error and call
-    // uint32_t buf = SCE_AVPLAYER_ERROR_MAYBE_EOF;
-    // run_event_callback(emuenv, thread_id, player_info, SCE_AVPLAYER_STATE_ERROR, 0, &buf);
+
+    // Decode before taking a new ring slot. An empty result used to be published as a
+    // successful frame, so the game drew that zeroed buffer for the rest of the movie
+    // while audio (which has no such gate) kept playing.
+    std::vector<uint8_t> data = player_info->player.receive_video();
+    if (data.empty()) {
+        if (!player_info->has_video_frame)
+            return false;
+        DecoderSize size = player_info->player.get_size();
+        frame_info->timestamp = player_info->player.last_timestamp;
+        frame_info->stream_details.video.width = size.width;
+        frame_info->stream_details.video.height = size.height;
+        frame_info->stream_details.video.aspect_ratio = size.height ? static_cast<float>(size.width) / static_cast<float>(size.height) : 0;
+        strcpy(frame_info->stream_details.video.language, "ENG");
+        frame_info->data = get_buffer(player_info, MediaType::VIDEO, emuenv.mem, H264DecoderState::buffer_size(size), false);
+        return true;
+    }
+
+    if (CATCHUP_VIDEO_PLAYBACK)
+        player_info->last_frame_time += framerate;
+    else
+        player_info->last_frame_time = current_time();
+
+    DecoderSize size = player_info->player.get_size();
+    const uint32_t need = std::max(H264DecoderState::buffer_size(size), static_cast<uint32_t>(data.size()));
+    Ptr<uint8_t> buffer = get_buffer(player_info, MediaType::VIDEO, emuenv.mem, need, true);
+    if (!buffer)
+        return false;
+    std::memcpy(buffer.get(emuenv.mem), data.data(), data.size());
+    notify_protected_write(emuenv.mem, buffer.address(), static_cast<uint32_t>(data.size()));
+    publish_frame_snapshot(buffer.address(), data.data(), static_cast<uint32_t>(data.size()));
+    player_info->has_video_frame = true;
 
     frame_info->timestamp = player_info->player.last_timestamp;
     frame_info->stream_details.video.width = size.width;
     frame_info->stream_details.video.height = size.height;
-    frame_info->stream_details.video.aspect_ratio = static_cast<float>(size.width) / static_cast<float>(size.height);
+    frame_info->stream_details.video.aspect_ratio = size.height ? static_cast<float>(size.width) / static_cast<float>(size.height) : 0;
     strcpy(frame_info->stream_details.video.language, "ENG");
     frame_info->data = buffer;
     return true;

@@ -30,6 +30,8 @@
 #include <algorithm>
 #include <cstring>
 #include <numeric>
+#include <unordered_map>
+#include <vector>
 #if defined(__x86_64__) && !defined(__APPLE__)
 #include <xxh_x86dispatch.h>
 #else
@@ -530,7 +532,7 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
             upload_format = SCE_GXM_TEXTURE_BASE_FORMAT_F32;
             break;
         case SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P2:
-        case SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P3:
+        case SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P3: {
             // Video frames: the decoder's output buffer can be a stub address the game never mapped
             // (CHAOS;CHILD). Converting it read outside guest memory and crashed the app: skip the frame
             if (!is_valid_addr_range(mem, gxm_texture.data_addr << 2, (gxm_texture.data_addr << 2) + layout_width * layout_height * 3 / 2)) {
@@ -538,13 +540,19 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
                 return;
             }
             texture_data_decompressed.resize(pixels_per_stride * memory_height * 4);
+            const uint32_t yuv_bytes = layout_width * layout_height * 3 / 2;
+            std::vector<uint8_t> stable_frame(yuv_bytes);
+            const uint8_t *yuv_src = static_cast<const uint8_t *>(pixels);
+            if (copy_frame_snapshot(gxm_texture.data_addr << 2, yuv_bytes, stable_frame.data()))
+                yuv_src = stable_frame.data();
             yuv420_texture_to_rgb(yuv_conversion_cache, texture_data_decompressed.data(),
-                static_cast<const uint8_t *>(pixels), pixels_per_stride, memory_height, layout_width, layout_height,
+                yuv_src, pixels_per_stride, memory_height, layout_width, layout_height,
                 base_format == SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P3);
             pixels = texture_data_decompressed.data();
             bpp = 32;
             upload_format = SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8;
             break;
+        }
         case SCE_GXM_TEXTURE_BASE_FORMAT_YUV422:
             if (!is_valid_addr_range(mem, gxm_texture.data_addr << 2, (gxm_texture.data_addr << 2) + layout_width * layout_height * 2)) {
                 LOG_WARN_ONCE("YUV422 texture at 0x{:08X} is not in mapped memory: skipped", gxm_texture.data_addr << 2);
@@ -769,6 +777,28 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
             range_protect_begin = align(gxm_texture.data_addr << 2, mem.host_page_size);
             range_protect_end = align_down((gxm_texture.data_addr << 2) + info->texture_size, mem.host_page_size);
             upload = info->dirty;
+        }
+    }
+    const SceGxmTextureBaseFormat bound_format = gxm::get_base_format(gxm::get_format(gxm_texture));
+    if (bound_format == SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P2 || bound_format == SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P3) {
+        uint32_t plane_w = gxm::get_width(gxm_texture);
+        uint32_t plane_h = gxm::get_height(gxm_texture);
+        if (!(gxm_texture.mip_count == 0xF && gxm_texture.texture_type() == SCE_GXM_TEXTURE_LINEAR)) {
+            plane_w = next_power_of_two(plane_w);
+            plane_h = next_power_of_two(plane_h);
+        }
+        const uint32_t plane_bytes = plane_w * plane_h * 3 / 2;
+        uint64_t generation = 0;
+        if (frame_snapshot_generation(gxm_texture.data_addr << 2, plane_bytes, generation)) {
+            // Upload the finished picture once. Reading the live buffer here races the next
+            // decode: the two pictures sit on one host page, so a half-written frame is what
+            // flashes and tears.
+            static std::unordered_map<uint32_t, uint64_t> uploaded_generation;
+            const uint32_t addr = gxm_texture.data_addr << 2;
+            upload = uploaded_generation[addr] != generation;
+            if (upload)
+                uploaded_generation[addr] = generation;
+            info->use_hash = true;
         }
     }
     current_info = info;

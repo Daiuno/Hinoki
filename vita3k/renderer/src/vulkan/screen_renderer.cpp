@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
+#include <thread>
 
 #ifdef _WIN32
 #include <vulkan/vulkan_win32.h>
@@ -302,6 +303,8 @@ void ScreenRenderer::create_swapchain() {
             swapchain_images = state.device.getSwapchainImagesKHR(swapchain);
         } catch (const vk::DeviceLostError &) {
             count_device_lost("creating the screen swapchain");
+            // The GPU just timed out. Rebuilding again immediately is what turns one timeout into a lost device.
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
         } catch (const vk::SystemError &error) {
             LOG_ERROR("Could not create the screen swapchain: {}", error.what());
         }

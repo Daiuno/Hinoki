@@ -122,7 +122,7 @@ static bool is_nonpdrm(EmuEnvState &emuenv, const fs::path &output_path, std::st
     if (licpath.empty()) {
         LOG_ERROR("{} is an encrypted dump without a license (no sce_sys/package/work.bin, none installed)", emuenv.app_info.app_title_id);
         if (error)
-            *error = fmt::format("{} needs its license: import its work.bin or zRIF first (+ \u203a License), then import the game again.", emuenv.app_info.app_title_id);
+            *error = fmt::format("{} needs its license (work.bin, .rif, or zRIF).", emuenv.app_info.app_title_id);
         fs::remove_all(output_path);
         return false;
     }

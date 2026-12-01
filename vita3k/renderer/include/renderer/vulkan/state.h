@@ -51,6 +51,8 @@ struct Viewport {
 
 struct VKState : public renderer::State {
     MemState *mem;
+    // Context whose command buffer is open. The render thread submits it if the game stops presenting.
+    VKContext *open_recording = nullptr;
 
     // 0 = automatic, > 0 = order in instance.enumeratePhysicalDevices
     int gpu_idx;

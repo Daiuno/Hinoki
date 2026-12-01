@@ -28,8 +28,18 @@ extern "C" {
 #include <cassert>
 
 uint64_t PlayerState::get_framerate_microseconds() {
-    AVRational rational = format->streams[video_stream_id]->avg_frame_rate;
-    return 1000000ull * rational.den / rational.num;
+    if (video_stream_id < 0 || !format)
+        return 33333;
+    AVStream *stream = format->streams[video_stream_id];
+    // avg_frame_rate is 0/0 on a lot of containers; r_frame_rate still has the real rate.
+    // Dividing by that zero made every later GetVideoData take the "not a new frame" path
+    // and hand the game an unfilled buffer: black picture, audio still playing.
+    AVRational rational = stream->avg_frame_rate;
+    if (rational.num <= 0 || rational.den <= 0)
+        rational = stream->r_frame_rate;
+    if (rational.num <= 0 || rational.den <= 0)
+        return 33333;
+    return 1000000ull * static_cast<uint64_t>(rational.den) / static_cast<uint64_t>(rational.num);
 }
 
 DecoderSize PlayerState::get_size() {

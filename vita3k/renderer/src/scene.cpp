@@ -100,10 +100,11 @@ COMMAND(handle_sync_surface_data) {
 
     const SceGxmNotification vertex_notification = helper.pop<SceGxmNotification>();
     const SceGxmNotification fragment_notification = helper.pop<SceGxmNotification>();
-    // with memory mapping, notifications are signaled another way
-    // also don't try to signal if there are no notifications
-    bool were_notifications_signaled = renderer.features.enable_memory_mapping
-        || (!vertex_notification.address && !fragment_notification.address);
+    // No addresses: nothing to signal. Memory mapping otherwise writes the notification after the
+    // GPU fence, together with the copy-back. Surface sync off means the guest is not waiting for
+    // that copy, and a scene that never closes would never signal: write the notification now.
+    bool were_notifications_signaled = (!vertex_notification.address && !fragment_notification.address)
+        || (renderer.features.enable_memory_mapping && !renderer.disable_surface_sync);
 
     auto signal_notifications = [&]() {
         if (were_notifications_signaled)
@@ -113,10 +114,11 @@ COMMAND(handle_sync_surface_data) {
         // signal the notification now
         std::unique_lock<std::mutex> lock(renderer.notification_mutex);
 
+        // Release, so a guest spin that loads the word with acquire cannot keep the old value.
         if (vertex_notification.address)
-            *vertex_notification.address.get(mem) = vertex_notification.value;
+            __atomic_store_n(vertex_notification.address.get(mem), vertex_notification.value, __ATOMIC_RELEASE);
         if (fragment_notification.address)
-            *fragment_notification.address.get(mem) = fragment_notification.value;
+            __atomic_store_n(fragment_notification.address.get(mem), fragment_notification.value, __ATOMIC_RELEASE);
 
         // unlocking before a notify should be faster
         lock.unlock();

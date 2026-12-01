@@ -887,6 +887,14 @@ void set_ios_fast_cpu(bool enabled) {
     ios_fast_cpu = enabled;
     LOG_INFO("Fast CPU (floating-point shortcuts): {}", enabled ? "on" : "off");
 }
+
+bool get_ios_fast_cpu() {
+    return ios_fast_cpu;
+}
+
+bool get_ios_accurate_cpu() {
+    return ios_accurate_cpu;
+}
 #endif
 
 std::unique_ptr<Dynarmic::A32::Jit> DynarmicCPU::make_jit() {

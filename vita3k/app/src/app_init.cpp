@@ -360,6 +360,13 @@ static void apply_builtin_game_fixes(EmuEnvState &emuenv, const std::string &app
         cc.disable_surface_sync = false;
         LOG_INFO("Game fix for {}: surface sync on (fixes the excessive bloom)", app_path);
     }
+    // Minecraft and LittleBigPlanet draw into a render target, then their own code copies those
+    // pixels into a separate display buffer. Surface sync is what writes the GPU image back first.
+    // Off, the copy reads empty memory: music and subtitles, black picture.
+    if (app_path == "PCSE00491" || app_path == "PCSD00006") {
+        cc.disable_surface_sync = false;
+        LOG_INFO("Game fix for {}: surface sync on (the game copies the rendered image to the display buffer)", app_path);
+    }
     // Persona 4 Golden: with GPU memory mapping its 3D scenes throw long spikes on iOS; without it
     // they draw correctly (tested on an iPhone 16 Pro)
     if (app_path == "PCSE00120" || app_path == "PCSB00245") {

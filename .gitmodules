@@ -31,7 +31,7 @@
 	url = https://github.com/zeux/pugixml
 [submodule "external/sdl"]
 	path = external/sdl
-	url = https://github.com/libsdl-org/SDL.git
+	url = https://github.com/Daiuno/SDL.git
 [submodule "external/spdlog"]
 	path = external/spdlog
 	url = https://github.com/gabime/spdlog
@@ -59,7 +59,7 @@
 	url = https://github.com/Cyan4973/xxHash
 [submodule "external/dynarmic"]
 	path = external/dynarmic
-	url = https://github.com/Vita3K/dynarmic.git
+	url = https://github.com/Daiuno/vita3kDynarmic.git
 [submodule "external/fmt"]
 	path = external/fmt
 	url = https://github.com/fmtlib/fmt.git

@@ -68,6 +68,13 @@ struct MemState {
     std::mutex protect_mutex;
 
     uint32_t host_page_size = 0;
+    uint32_t host_page_shift = 12;
+    // One byte per host page: 0 inaccessible, 1 read-only, 2 read-write. The interpreter consults this
+    // before a raw access so a protected page is opened without raising a signal.
+    std::unique_ptr<uint8_t[]> host_page_perm;
+    // Bumped when those bytes change. The interpreter remembers open pages against this value
+    // so a run of loads does not reload a permission byte every instruction.
+    std::atomic<uint32_t> perm_epoch{ 1 };
     Memory memory;
     AllocPageTable alloc_table;
     BitmapAllocator allocator;

@@ -35,6 +35,7 @@ struct CPUState {
 
     // For reuse by a later thread (see init_cpu): how the JIT was made, and its registers when new
     bool cpu_opt = false;
+    uint8_t cpu_backend = 0;
     CPUContext initial_context{};
     // The game session it was made in: never reused by another one (other guest memory)
     uint64_t pool_epoch = 0;

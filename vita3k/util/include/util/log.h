@@ -64,6 +64,9 @@ namespace logging {
 
 ExitCode init(const Root &root_paths, bool use_stdout);
 void set_level(spdlog::level::level_enum log_level);
+/// When false, every log is dropped before it is formatted. Later set_level calls stay off until this is true.
+void set_output_enabled(bool enabled);
+bool output_enabled();
 ExitCode add_sink(const fs::path &log_path);
 void set_log_callback(std::function<void(std::string, int)> cb);
 

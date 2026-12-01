@@ -1670,51 +1670,58 @@ vk::ImageView VKSurfaceCache::sourcing_color_surface_for_presentation(Ptr<const 
         // they do not overlap
         return nullptr;
 
-    if (info.stride_bytes == pitch * 4) {
-        // In assumption the format is RGBA8
-        const size_t data_delta = address.address() - ite->first;
-        uint32_t limited_height = viewport.height;
-        if ((data_delta % (pitch * 4)) == 0) {
-            uint32_t start_sourced_line = static_cast<uint32_t>((data_delta / (pitch * 4)) * state.res_multiplier);
-            if ((start_sourced_line + viewport.height) > info.height) {
-                // Sometimes the surface is just missing a little bit of lines
-                if (start_sourced_line < info.height) {
-                    // Just limit the height and display it
-                    limited_height = info.height - start_sourced_line;
-                } else {
-                    LOG_ERROR("Trying to present non-existent segment in cached color surface!");
-                    return nullptr;
-                }
-            }
+    // The display buffer is RGBA8. A render target the game drew into often has a wider stride than
+    // the display pitch. Requiring an exact match missed it, and the screen then copied guest memory.
+    // With surface sync off that memory is still empty: music and subtitles, black picture.
+    const bool rgba8 = info.texture.format == vk::Format::eR8G8B8A8Unorm
+        || info.texture.format == vk::Format::eR8G8B8A8Srgb;
+    if (!rgba8 || info.stride_bytes == 0)
+        return nullptr;
 
-            // Compute position in texture
-            viewport.offset_x = 0;
-            viewport.offset_y = start_sourced_line;
-            viewport.width = std::min(viewport.width, static_cast<uint32_t>(info.width));
-            viewport.height = limited_height;
-            viewport.texture_width = info.width;
-            viewport.texture_height = info.height;
+    const size_t data_delta = address.address() - ite->first;
+    uint32_t row_bytes = info.stride_bytes;
+    if ((data_delta % row_bytes) != 0 && pitch != 0 && (data_delta % (pitch * 4)) == 0)
+        row_bytes = pitch * 4;
+    if ((data_delta % row_bytes) != 0)
+        return nullptr;
 
-            if (info.swizzle == vkutil::rgba_mapping && info.texture.format == vk::Format::eR8G8B8A8Unorm)
-                return info.texture.view;
-
-            if (!info.alternate_view) {
-                // create a view with the right swizzle and without gamma correction
-                vk::ImageViewCreateInfo view_info{
-                    .image = info.texture.image,
-                    .viewType = vk::ImageViewType::e2D,
-                    .format = vk::Format::eR8G8B8A8Unorm,
-                    .components = vkutil::color_to_texture_swizzle(info.swizzle, vkutil::rgba_mapping),
-                    .subresourceRange = vkutil::color_subresource_range
-                };
-                info.alternate_view = state.device.createImageView(view_info);
-            }
-
-            return info.alternate_view;
+    uint32_t limited_height = viewport.height;
+    uint32_t start_sourced_line = static_cast<uint32_t>((data_delta / row_bytes) * state.res_multiplier);
+    if ((start_sourced_line + viewport.height) > info.height) {
+        // Sometimes the surface is just missing a little bit of lines
+        if (start_sourced_line < info.height) {
+            // Just limit the height and display it
+            limited_height = info.height - start_sourced_line;
+        } else {
+            LOG_ERROR("Trying to present non-existent segment in cached color surface!");
+            return nullptr;
         }
     }
 
-    return nullptr;
+    // Compute position in texture
+    viewport.offset_x = 0;
+    viewport.offset_y = start_sourced_line;
+    viewport.width = std::min(viewport.width, static_cast<uint32_t>(info.width));
+    viewport.height = limited_height;
+    viewport.texture_width = info.width;
+    viewport.texture_height = info.height;
+
+    if (info.swizzle == vkutil::rgba_mapping && info.texture.format == vk::Format::eR8G8B8A8Unorm)
+        return info.texture.view;
+
+    if (!info.alternate_view) {
+        // create a view with the right swizzle and without gamma correction
+        vk::ImageViewCreateInfo view_info{
+            .image = info.texture.image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = vk::Format::eR8G8B8A8Unorm,
+            .components = vkutil::color_to_texture_swizzle(info.swizzle, vkutil::rgba_mapping),
+            .subresourceRange = vkutil::color_subresource_range
+        };
+        info.alternate_view = state.device.createImageView(view_info);
+    }
+
+    return info.alternate_view;
 }
 
 std::vector<uint32_t> VKSurfaceCache::dump_frame(Ptr<const void> address, uint32_t width, uint32_t height, uint32_t pitch) {

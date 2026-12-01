@@ -36,6 +36,8 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     Ptr<void> indices, size_t count, uint32_t instance_count, MemState &mem, const Config &config);
 
 void mid_scene_flush(VKContext &context, const SceGxmNotification notification);
+// Submit the command buffer a game left open while it waits, then keep recording for the next draw.
+void flush_open_recording(VKState &state);
 void new_frame(VKContext &context);
 void signal_sync_object(VKState &state, SceGxmSyncObject *sync_object, uint32_t timestamp);
 

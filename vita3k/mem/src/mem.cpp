@@ -23,11 +23,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <cstring>
 #include <iterator>
 #include <mutex>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -95,6 +98,31 @@ void set_guest_backing_provider(GuestBackingProvider provider) {
     g_backing_provider = provider;
 }
 
+// Interpreter-visible page rights. The host mapping stays writable on iOS; see protect_inner.
+constexpr uint8_t HOST_PERM_NONE = 0;
+constexpr uint8_t HOST_PERM_READ = 1;
+constexpr uint8_t HOST_PERM_WRITE = 2;
+
+static void set_host_page_perm(MemState &state, uint64_t addr, uint64_t size, uint8_t perm) {
+    if (!state.host_page_perm || size == 0)
+        return;
+    const uint64_t page = state.host_page_size;
+    const uint64_t begin = align_down(addr, page);
+    // uint64 so the last page of the 4 GiB arena does not wrap.
+    const uint64_t end = align(addr + size, page);
+    uint8_t *const base = state.host_page_perm.get();
+    bool changed = false;
+    for (uint64_t p = begin; p < end; p += page) {
+        uint8_t *const slot = base + (p >> state.host_page_shift);
+        if (__atomic_load_n(slot, __ATOMIC_RELAXED) == perm)
+            continue;
+        __atomic_store_n(slot, perm, __ATOMIC_RELEASE);
+        changed = true;
+    }
+    if (changed)
+        state.perm_epoch.fetch_add(1, std::memory_order_release);
+}
+
 bool prereserve_guest_memory() {
 #ifdef _WIN32
     // Not needed on desktop: the address space is large and nothing else
@@ -124,6 +152,9 @@ bool init(MemState &state, const bool use_page_table) {
 #endif
 
     assert(state.host_page_size >= 4096); // Limit imposed by Unicorn.
+
+    state.host_page_shift = static_cast<uint32_t>(std::countr_zero(state.host_page_size));
+    state.host_page_perm.reset(new uint8_t[static_cast<size_t>(TOTAL_MEM_SIZE >> state.host_page_shift)]());
 
     state.invalid_access_logged.clear();
 
@@ -203,6 +234,7 @@ bool init(MemState &state, const bool use_page_table) {
     const int ret = mprotect(state.memory.get(), state.host_page_size, PROT_NONE);
     LOG_CRITICAL_IF(ret == -1, "mprotect failed: {}", get_error_msg());
 #endif
+    set_host_page_perm(state, 0, state.host_page_size, HOST_PERM_NONE);
 
     state.use_page_table = use_page_table;
     if (use_page_table) {
@@ -265,6 +297,7 @@ static Address alloc_inner(MemState &state, uint32_t start_page, uint32_t page_c
     const int ret = mprotect(commit_ptr, commit_size, PROT_READ | PROT_WRITE);
     LOG_CRITICAL_IF(ret == -1, "mprotect failed: {}", get_error_msg());
 #endif
+    set_host_page_perm(state, commit_start, commit_size, HOST_PERM_WRITE);
     std::memset(&state.memory[addr], 0, size);
 
     AllocMemPage &page = state.alloc_table[page_num];
@@ -334,6 +367,7 @@ void unprotect_inner(MemState &state, Address addr, uint32_t size) {
     const int ret = mprotect(aligned_start, aligned_size, PROT_READ | PROT_WRITE);
     LOG_CRITICAL_IF(ret == -1, "mprotect failed: {}", get_error_msg());
 #endif
+    set_host_page_perm(state, addr, size, HOST_PERM_WRITE);
 }
 
 void protect_inner(MemState &state, Address addr, uint32_t size, const MemPerm perm) {
@@ -349,10 +383,24 @@ void protect_inner(MemState &state, Address addr, uint32_t size, const MemPerm p
     DWORD old_protect = 0;
     const BOOL ret = VirtualProtect(aligned_start, aligned_size, (perm == MemPerm::None) ? PAGE_NOACCESS : ((perm == MemPerm::ReadOnly) ? PAGE_READONLY : PAGE_READWRITE), &old_protect);
     LOG_CRITICAL_IF(!ret, "VirtualAlloc failed: {}", get_error_msg());
+#elif defined(VITA3K_PLATFORM_IOS)
+    // Read-only and no-access protections exist so a guest write can notify the texture cache.
+    // Doing that with mprotect raises EXC_BAD_ACCESS, and the debugger stops before the signal
+    // handler runs. Leave the page writable and record the restriction for the interpreter.
+    if (perm == MemPerm::None || perm == MemPerm::ReadOnly) {
+        const int ret = mprotect(aligned_start, aligned_size, PROT_READ | PROT_WRITE);
+        LOG_CRITICAL_IF(ret == -1, "mprotect failed: {}", get_error_msg());
+        set_host_page_perm(state, addr, size, perm == MemPerm::None ? HOST_PERM_NONE : HOST_PERM_READ);
+        return;
+    }
+    const int ret = mprotect(aligned_start, aligned_size, PROT_READ | PROT_WRITE);
+    LOG_CRITICAL_IF(ret == -1, "mprotect failed: {}", get_error_msg());
 #else
     const int ret = mprotect(aligned_start, aligned_size, (perm == MemPerm::None) ? PROT_NONE : ((perm == MemPerm::ReadOnly) ? PROT_READ : (PROT_READ | PROT_WRITE)));
     LOG_CRITICAL_IF(ret == -1, "mprotect failed: {}", get_error_msg());
 #endif
+    const uint8_t access = perm == MemPerm::None ? HOST_PERM_NONE : (perm == MemPerm::ReadOnly ? HOST_PERM_READ : HOST_PERM_WRITE);
+    set_host_page_perm(state, addr, size, access);
 }
 
 // A write hit a protected host page that no segment covers exactly (host pages are 16 KiB on Apple
@@ -482,6 +530,84 @@ bool add_protect(MemState &state, Address addr, const uint32_t size, const MemPe
     protect_inner(state, addr, protect.size, protect.perm);
 
     state.protect_tree.emplace(addr, std::move(protect));
+    return true;
+}
+
+void prepare_guest_access(MemState &state, Address addr, uint32_t size, bool write) {
+    if (!state.host_page_perm || size == 0 || !state.memory)
+        return;
+    const uint32_t shift = state.host_page_shift;
+    const uint8_t need = write ? HOST_PERM_WRITE : HOST_PERM_READ;
+    auto allowed = [&](Address at) {
+        return __atomic_load_n(state.host_page_perm.get() + (static_cast<uint64_t>(at) >> shift), __ATOMIC_ACQUIRE) >= need;
+    };
+    const Address last = addr + size - 1;
+    if (allowed(addr) && allowed(last))
+        return;
+    uint8_t *const base = state.memory.get();
+    if (!allowed(addr))
+        handle_access_violation(state, base + addr, write);
+    if ((static_cast<uint64_t>(addr) >> shift) != (static_cast<uint64_t>(last) >> shift) && !allowed(last))
+        handle_access_violation(state, base + last, write);
+}
+
+void notify_protected_write(MemState &state, Address addr, uint32_t size) {
+    if (!addr || size == 0 || !state.memory)
+        return;
+    // One texture is one protect segment, so opening the first covered page marks the whole
+    // upload dirty. Skip the call when nothing is tracking this range: that path logs a warning.
+    const Address covered = is_protecting(state, addr) ? addr : addr + size - 1;
+    if (!is_protecting(state, covered))
+        return;
+    handle_access_violation(state, state.memory.get() + covered, true);
+}
+
+namespace {
+struct PublishedFrame {
+    std::vector<uint8_t> bytes;
+    uint64_t generation = 0;
+};
+
+std::mutex published_frames_mutex;
+std::unordered_map<uint32_t, PublishedFrame> published_frames;
+uint64_t next_frame_generation = 1;
+}
+
+void publish_frame_snapshot(uint32_t address, const uint8_t *data, uint32_t size) {
+    if (!address || !data || size == 0)
+        return;
+    const std::lock_guard<std::mutex> lock(published_frames_mutex);
+    PublishedFrame &frame = published_frames[address];
+    frame.bytes.assign(data, data + size);
+    frame.generation = next_frame_generation++;
+    if (published_frames.size() <= 8)
+        return;
+    auto oldest = published_frames.begin();
+    for (auto it = published_frames.begin(); it != published_frames.end(); ++it) {
+        if (it->second.generation < oldest->second.generation)
+            oldest = it;
+    }
+    if (oldest->first != address)
+        published_frames.erase(oldest);
+}
+
+bool frame_snapshot_generation(uint32_t address, uint32_t size, uint64_t &generation) {
+    const std::lock_guard<std::mutex> lock(published_frames_mutex);
+    const auto it = published_frames.find(address);
+    if (it == published_frames.end() || it->second.bytes.size() != size)
+        return false;
+    generation = it->second.generation;
+    return true;
+}
+
+bool copy_frame_snapshot(uint32_t address, uint32_t size, uint8_t *dest) {
+    if (!dest)
+        return false;
+    const std::lock_guard<std::mutex> lock(published_frames_mutex);
+    const auto it = published_frames.find(address);
+    if (it == published_frames.end() || it->second.bytes.size() != size)
+        return false;
+    std::memcpy(dest, it->second.bytes.data(), size);
     return true;
 }
 
@@ -667,6 +793,7 @@ void free(MemState &state, Address address) {
             LOG_CRITICAL_IF(ret == -1, "mprotect failed: {}", get_error_msg());
             ret = madvise(memory, batch_size, MADV_DONTNEED);
             LOG_CRITICAL_IF(ret == -1, "madvise failed: {}", get_error_msg());
+            set_host_page_perm(state, batch_start, batch_size, HOST_PERM_NONE);
 #endif
             batch_size = 0;
         }
@@ -683,6 +810,7 @@ void free(MemState &state, Address address) {
         LOG_CRITICAL_IF(ret == -1, "mprotect failed: {}", get_error_msg());
         ret = madvise(memory, batch_size, MADV_DONTNEED);
         LOG_CRITICAL_IF(ret == -1, "madvise failed: {}", get_error_msg());
+        set_host_page_perm(state, batch_start, batch_size, HOST_PERM_NONE);
 #endif
     }
 }

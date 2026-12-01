@@ -72,7 +72,7 @@ COMMAND(handle_notification) {
         std::unique_lock<std::mutex> lock(renderer.notification_mutex);
         uint32_t *val = notif.address.get(mem);
         if (val) // Ratchet and clank Trilogy request this
-            *val = notif.value;
+            __atomic_store_n(val, notif.value, __ATOMIC_RELEASE);
     }
     renderer.notification_ready.notify_all();
 }

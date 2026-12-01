@@ -23,6 +23,7 @@
 #include <vkutil/vkutil.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <type_traits>
 
@@ -35,15 +36,46 @@ namespace renderer::vulkan {
 // carry on as if the call had finished: at worst one frame is wrong. Elsewhere it stays fatal.
 // Device-lost errors in the current game session, and what to do when they keep coming (MoltenVK
 // then fails every call: the game would only show a frozen picture). Set by the iOS app.
+// One timed-out command buffer makes every later submit, fence and swapchain call report device
+// lost for a moment. Counting each of those closed the game. The streak is one step per second of
+// continuous failure, and a call that succeeds starts it over.
 inline std::atomic<uint32_t> &device_lost_count() {
     static std::atomic<uint32_t> count{ 0 };
     return count;
+}
+inline std::atomic<uint32_t> &device_lost_streak() {
+    static std::atomic<uint32_t> streak{ 0 };
+    return streak;
+}
+// Set when a streak reaches the limit. Survives a later successful call, so the session-end
+// policy still sees that the GPU was stuck, not merely that a few calls failed.
+inline std::atomic<bool> &device_lost_persistent() {
+    static std::atomic<bool> persistent{ false };
+    return persistent;
+}
+// Timestamp of the last failure that advanced the streak. Later failures inside one second are the
+// same incident (MoltenVK repeating device lost) and do not advance it.
+inline std::atomic<int64_t> &device_lost_burst_at() {
+    static std::atomic<int64_t> at{ 0 };
+    return at;
 }
 inline std::atomic<void (*)()> &on_persistent_device_lost() {
     static std::atomic<void (*)()> callback{ nullptr };
     return callback;
 }
 constexpr uint32_t PERSISTENT_DEVICE_LOST_ERRORS = 20;
+
+inline void reset_device_lost() {
+    device_lost_count().store(0, std::memory_order_relaxed);
+    device_lost_streak().store(0, std::memory_order_relaxed);
+    device_lost_persistent().store(false, std::memory_order_relaxed);
+    device_lost_burst_at().store(0, std::memory_order_relaxed);
+}
+
+inline void note_gpu_recovered() {
+    device_lost_streak().store(0, std::memory_order_relaxed);
+    device_lost_burst_at().store(0, std::memory_order_relaxed);
+}
 
 inline uint32_t count_device_lost(const char *where) {
     // Off screen, iOS refuses GPU work and MoltenVK calls that a lost device: the GPU did not fail,
@@ -54,10 +86,18 @@ inline uint32_t count_device_lost(const char *where) {
             LOG_WARN("GPU work refused during {} while Vita3K is off screen (not counted as a GPU error)", where);
         return device_lost_count().load();
     }
+    const int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
+    const int64_t window = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(1)).count();
+    const int64_t prev = device_lost_burst_at().load(std::memory_order_relaxed);
+    const bool same_burst = prev != 0 && now - prev < window;
+    if (!same_burst)
+        device_lost_burst_at().store(now, std::memory_order_relaxed);
     const uint32_t n = ++device_lost_count();
+    const uint32_t streak = same_burst ? device_lost_streak().load(std::memory_order_relaxed) : ++device_lost_streak();
     if (n <= 5 || (n & (n - 1)) == 0)
-        LOG_ERROR("GPU error (device lost) during {}; continuing ({} so far)", where, n);
-    if (n == PERSISTENT_DEVICE_LOST_ERRORS) {
+        LOG_ERROR("GPU error (device lost) during {}; continuing ({} so far, {} in a row)", where, n, streak);
+    if (streak == PERSISTENT_DEVICE_LOST_ERRORS) {
+        device_lost_persistent().store(true, std::memory_order_relaxed);
         LOG_ERROR("The GPU keeps failing: ending the game");
         if (auto callback = on_persistent_device_lost().load())
             callback();
@@ -70,7 +110,21 @@ auto tolerate_device_lost(const char *where, F &&call) -> decltype(call()) {
     using Result = decltype(call());
 #ifdef __APPLE__
     try {
-        return call();
+        if constexpr (std::is_same_v<Result, vk::Result>) {
+            const vk::Result result = call();
+            if (result == vk::Result::eErrorDeviceLost)
+                count_device_lost(where);
+            else
+                note_gpu_recovered();
+            return result;
+        } else if constexpr (std::is_void_v<Result>) {
+            call();
+            note_gpu_recovered();
+        } else {
+            auto result = call();
+            note_gpu_recovered();
+            return result;
+        }
     } catch (const vk::DeviceLostError &) {
         count_device_lost(where);
         if constexpr (std::is_same_v<Result, vk::Result>)
