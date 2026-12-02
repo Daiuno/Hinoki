@@ -1011,7 +1011,12 @@ void run_session(std::string title_id, void *metal_layer) {
         };
 
         // Audio and motion only: video, gamepads and the window belong to the host
+#if defined(VITA3K_PLATFORM_TVOS)
+        // No accelerometer or gyroscope. Audio stays; recording is refused in SceAudioIn.
+        if (!SDL_Init(SDL_INIT_AUDIO)) {
+#else
         if (!SDL_Init(SDL_INIT_AUDIO | SDL_INIT_SENSOR)) {
+#endif
             fail(fmt::format("SDL_Init failed: {}", SDL_GetError()));
             break;
         }

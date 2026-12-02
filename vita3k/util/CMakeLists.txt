@@ -31,7 +31,7 @@ if(ANDROID)
 endif()
 target_compile_definitions(util PRIVATE $<$<CONFIG:Debug,RelWithDebInfo>:TRACY_ENABLE>)
 
-if(NOT ANDROID AND NOT IOS)
+if(NOT ANDROID AND NOT IOS AND NOT TVOS)
 	add_executable(
 		util-tests
 		tests/intrusive_list_tests.cpp

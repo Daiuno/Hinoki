@@ -188,10 +188,15 @@ static void refresh_camera_image(Camera *self) {
 
     self->pImpl->sdl_camera.reset();
     self->pImpl->frame.reset();
+#if !defined(VITA3K_PLATFORM_TVOS)
     if (self->type == CameraType::WebCamera) {
         if (!init_web_camera(self))
             self->type = CameraType::Image;
     }
+#else
+    if (self->type == CameraType::WebCamera)
+        self->type = CameraType::SolidColor;
+#endif
     if (self->type == CameraType::Image) {
         if (!init_image(self))
             self->type = CameraType::SolidColor;
@@ -425,6 +430,12 @@ void CameraState::deinit() {
 BOOST_DESCRIBE_ENUM(SDL_CameraPosition, SDL_CAMERA_POSITION_UNKNOWN, SDL_CAMERA_POSITION_FRONT_FACING, SDL_CAMERA_POSITION_BACK_FACING)
 
 void init_default_cameras(Config &cfg) {
+#if defined(VITA3K_PLATFORM_TVOS)
+    // tvOS has no camera. A solid frame keeps sceCamera usable without a capture device.
+    cfg.front_camera_type = SolidColor;
+    cfg.back_camera_type = SolidColor;
+    return;
+#endif
     if (!((cfg.front_camera_type == WebCamera && cfg.front_camera_id.empty()) || (cfg.back_camera_type == WebCamera && cfg.back_camera_id.empty())))
         return;
     LOG_DEBUG("Initialize default cameras...");

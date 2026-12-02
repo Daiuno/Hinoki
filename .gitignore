@@ -17,6 +17,7 @@ CMakeUserPresets.json
 compile_commands.json
 /.gdbinit
 build-ios-framework
+build-tvos-framework
 
 # Locally downloaded AppImage tools
 /appimage/*.AppImage

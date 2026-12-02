@@ -36,8 +36,8 @@ set(CMAKE_FOLDER externals)
 option(BUILD_SHARED_LIBS "Build shared library" OFF)
 option(CAPSTONE_ARCHITECTURE_DEFAULT "Whether architectures are enabled by default" OFF)
 option(CAPSTONE_ARM_SUPPORT "ARM support" ON)
-if(IOS)
-	# Capstone builds x86_64+arm64 on every Apple platform unless told otherwise; iOS is arm64 only
+if(IOS OR TVOS)
+	# Capstone builds x86_64+arm64 on every Apple platform unless told otherwise; iOS and tvOS are arm64 only
 	set(CAPSTONE_BUILD_MACOS_THIN ON CACHE BOOL "" FORCE)
 endif()
 add_subdirectory(capstone EXCLUDE_FROM_ALL)
@@ -84,14 +84,14 @@ add_subdirectory(libfat16)
 add_library(miniz STATIC miniz/miniz.c miniz/miniz.h)
 target_include_directories(miniz PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/miniz")
 
-if(IOS)
-	# Everything is linked into the app binary on iOS, so SDL is a static library there
+if(IOS OR TVOS)
+	# Everything is linked into the app binary on iOS and tvOS, so SDL is a static library there
 	set(SDL_SHARED OFF CACHE BOOL "" FORCE)
 	set(SDL_STATIC ON CACHE BOOL "" FORCE)
 	set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
 endif()
-if(IOS)
-	# iOS: SDL's audio session never ducks other apps (0003) and never restarts audio while the app is
+if(IOS OR TVOS)
+	# iOS and tvOS: SDL's audio session never ducks other apps (0003) and never restarts audio while the app is
 	# off screen (0005)
 	foreach(SDL_IOS_PATCH_NAME 0003-sdl-no-duck-others.patch 0005-sdl-no-background-audio-restart.patch)
 		set(SDL_IOS_PATCH "${CMAKE_SOURCE_DIR}/vita3k/ios/patches/${SDL_IOS_PATCH_NAME}")
@@ -103,9 +103,17 @@ if(IOS)
 				WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/sdl"
 				RESULT_VARIABLE SDL_IOS_PATCH_RESULT)
 			if(NOT SDL_IOS_PATCH_RESULT EQUAL 0)
-				message(FATAL_ERROR "Could not apply ${SDL_IOS_PATCH} to external/sdl")
+				# Upstream SDL moves around this function. If the Hinoki edit is already in the file,
+				# a context mismatch must not fail the tvOS configure or rewrite the iOS tree.
+				file(READ "${CMAKE_CURRENT_SOURCE_DIR}/sdl/src/audio/coreaudio/SDL_coreaudio.m" SDL_AUDIO_SRC)
+				if(SDL_AUDIO_SRC MATCHES "Hinoki:")
+					message(STATUS "${SDL_IOS_PATCH_NAME} already present in SDL")
+				else()
+					message(FATAL_ERROR "Could not apply ${SDL_IOS_PATCH} to external/sdl")
+				endif()
+			else()
+				message(STATUS "Applied ${SDL_IOS_PATCH_NAME} to SDL")
 			endif()
-			message(STATUS "Applied ${SDL_IOS_PATCH_NAME} to SDL")
 		endif()
 	endforeach()
 endif()
@@ -153,7 +161,7 @@ endif()
 set(DYNARMIC_TESTS OFF CACHE BOOL "")
 set(DYNARMIC_NO_BUNDLED_FMT ON CACHE BOOL "")
 set(DYNARMIC_FRONTENDS "A32" CACHE STRING "")
-if(IOS)
+if(IOS OR TVOS)
 	# iOS JIT (from Tsubomi by 125hz): dynarmic code caches are StikDebug-prepared RX mappings with
 	# a writable alias on iOS 26+ (0001), and a count of full-cache wipes so a thread that keeps
 	# filling its cache can move to a bigger one (0002); hint instructions other than WFI (PLD, YIELD,
@@ -311,6 +319,41 @@ if(IOS)
 	target_link_libraries(moltenvk_static INTERFACE
 		"-framework Metal" "-framework IOSurface" "-framework QuartzCore"
 		"-framework CoreGraphics" "-framework UIKit" "-framework Foundation" c++)
+elseif(TVOS)
+	# The iOS package has no tvOS slice. MoltenVK-all does (tvos-arm64_arm64e); keep arm64 only.
+	set(MOLTENVK_ALL_TAR "${CMAKE_BINARY_DIR}/external/MoltenVK-all.tar")
+	if(NOT EXISTS "${MOLTENVK_ALL_TAR}")
+		message(STATUS "Downloading MoltenVK (includes tvOS)...")
+		file(DOWNLOAD https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.1/MoltenVK-all.tar
+			"${MOLTENVK_ALL_TAR}"
+			SHOW_PROGRESS
+			EXPECTED_HASH SHA256=2c498bf8c98b88ba1e84c1f153403d4c1a8490c122d9e2a3df238b25d4e10557)
+	endif()
+	if(NOT EXISTS "${CMAKE_BINARY_DIR}/external/MoltenVK/include")
+		execute_process(COMMAND tar xf "${MOLTENVK_ALL_TAR}" --strip-components=1 MoltenVK/MoltenVK
+			WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/external")
+	endif()
+	file(GLOB_RECURSE MOLTENVK_TVOS_STATIC_CANDIDATES "${CMAKE_BINARY_DIR}/external/MoltenVK/static/*/tvos-arm64_arm64e/libMoltenVK.a")
+	list(LENGTH MOLTENVK_TVOS_STATIC_CANDIDATES MOLTENVK_TVOS_STATIC_COUNT)
+	if(MOLTENVK_TVOS_STATIC_COUNT EQUAL 0)
+		message(FATAL_ERROR "libMoltenVK.a for tvos-arm64 not found in the MoltenVK package")
+	endif()
+	list(GET MOLTENVK_TVOS_STATIC_CANDIDATES 0 MOLTENVK_TVOS_FAT_LIB)
+	set(MOLTENVK_TVOS_STATIC_LIB "${CMAKE_BINARY_DIR}/external/libMoltenVK-tvos-arm64.a")
+	if(NOT EXISTS "${MOLTENVK_TVOS_STATIC_LIB}")
+		execute_process(COMMAND lipo "${MOLTENVK_TVOS_FAT_LIB}" -thin arm64 -output "${MOLTENVK_TVOS_STATIC_LIB}"
+			RESULT_VARIABLE MOLTENVK_LIPO_RESULT)
+		if(NOT MOLTENVK_LIPO_RESULT EQUAL 0)
+			message(FATAL_ERROR "Could not thin MoltenVK to arm64")
+		endif()
+	endif()
+	message(STATUS "MoltenVK tvOS static library: ${MOLTENVK_TVOS_STATIC_LIB}")
+	target_include_directories(vulkan INTERFACE "${CMAKE_BINARY_DIR}/external/MoltenVK/include")
+	add_library(moltenvk_static STATIC IMPORTED GLOBAL)
+	set_target_properties(moltenvk_static PROPERTIES IMPORTED_LOCATION "${MOLTENVK_TVOS_STATIC_LIB}")
+	target_link_libraries(moltenvk_static INTERFACE
+		"-framework Metal" "-framework IOSurface" "-framework QuartzCore"
+		"-framework CoreGraphics" "-framework UIKit" "-framework Foundation" c++)
 elseif(APPLE)
 	if(NOT EXISTS "${CMAKE_BINARY_DIR}/external/MoltenVK-macos.tar")
 		message(STATUS "Downloading MoltenVK...")
@@ -358,9 +401,9 @@ if(ANDROID)
 	set(USE_STATIC_ANDROID_FFMPEG ON)
 endif()
 add_subdirectory(ffmpeg)
-if(IOS)
+if(IOS OR TVOS)
 	# ffmpeg-core links the macOS framework set on every Apple platform. AudioUnit is not a
-	# framework on iOS (it lives in AudioToolbox), so swap in the iOS set.
+	# framework on iOS or tvOS (it lives in AudioToolbox), so swap in that set.
 	get_target_property(FFMPEG_IOS_LINK_LIBS ffmpeg INTERFACE_LINK_LIBRARIES)
 	list(REMOVE_ITEM FFMPEG_IOS_LINK_LIBS "-framework AudioUnit" "-framework CoreServices")
 	list(APPEND FFMPEG_IOS_LINK_LIBS "-framework AVFoundation")
@@ -372,7 +415,7 @@ if(MINGW)
 endif()
 
 # iOS gets OpenSSL from vcpkg (arm64-ios triplet), never from the host's Homebrew
-if((APPLE OR NOT FORCE_BUILD_OPENSSL_MAC) AND NOT IOS)
+if((APPLE OR NOT FORCE_BUILD_OPENSSL_MAC) AND NOT IOS AND NOT TVOS)
 	execute_process(
 		COMMAND brew --prefix openssl
 		RESULT_VARIABLE BREW_RESULT
@@ -564,7 +607,7 @@ endif()
 # Use XDG desktop portals on Linux
 set(NFD_PORTAL ON)
 
-if(NOT ANDROID AND NOT IOS)
+if(NOT ANDROID AND NOT IOS AND NOT TVOS)
 	# nativefiledialog-extended
 	add_subdirectory(nativefiledialog-extended)
 

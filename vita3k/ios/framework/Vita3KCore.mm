@@ -106,7 +106,10 @@ static NSArray<Vita3KApp *> *wrap_apps(const std::vector<v3k_framework::AppInfo>
 - (void)commonInit {
     self.opaque = YES;
     self.backgroundColor = UIColor.blackColor;
+#if !TARGET_OS_TV
+    // tvOS UIView has no multi-touch; the Siri Remote and controllers do not use this flag.
     self.multipleTouchEnabled = YES;
+#endif
     CAMetalLayer *layer = (CAMetalLayer *)self.layer;
     layer.opaque = YES;
     layer.contentsScale = UIScreen.mainScreen.nativeScale;

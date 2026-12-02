@@ -200,7 +200,7 @@ if(ANDROID)
 		endforeach()
 		set_target_properties(vita3k PROPERTIES LINK_FLAGS "${LIBS_TO_EXCLUDE_FLAG}")
 	endif()
-elseif(IOS AND VITA3K_IOS_FRAMEWORK)
+elseif((IOS OR TVOS) AND VITA3K_IOS_FRAMEWORK)
 	include(${CMAKE_CURRENT_SOURCE_DIR}/ios/framework/framework_target.cmake)
 elseif(IOS)
 	include(${CMAKE_CURRENT_SOURCE_DIR}/ios/ios_target.cmake)
@@ -262,14 +262,14 @@ else()
 	set_target_properties(vita3k PROPERTIES OUTPUT_NAME Vita3K)
 endif()
 
-if(NOT ANDROID AND NOT IOS)
+if(NOT ANDROID AND NOT IOS AND NOT TVOS)
 	set_target_properties(vita3k PROPERTIES
 		ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
 		LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
 		RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 endif()
 
-if(IOS AND VITA3K_IOS_FRAMEWORK)
+if((IOS OR TVOS) AND VITA3K_IOS_FRAMEWORK)
 	# The framework bundle is assembled in ios/framework/framework_target.cmake
 elseif(IOS)
 	include(${CMAKE_CURRENT_SOURCE_DIR}/ios/ios_bundle.cmake)

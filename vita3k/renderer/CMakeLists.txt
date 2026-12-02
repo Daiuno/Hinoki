@@ -57,7 +57,7 @@ endif()
 
 if(APPLE)
 	target_sources(renderer PRIVATE src/vulkan/metal_layer.mm)
-	if(IOS)
+	if(IOS OR TVOS)
 		target_link_libraries(renderer PRIVATE "-framework QuartzCore" "-framework UIKit")
 	else()
 		target_link_libraries(renderer PRIVATE "-framework QuartzCore" "-framework Cocoa")

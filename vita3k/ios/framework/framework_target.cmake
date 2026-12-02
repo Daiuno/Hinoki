@@ -40,16 +40,24 @@ target_link_libraries(vita3k PRIVATE
 	"-framework GameController"
 	"-framework AVFoundation"
 	"-framework AudioToolbox"
-	"-framework CoreMotion"
-	"-framework CoreHaptics"
 	"-framework Security"
 )
+# tvOS has no motion hardware and no CoreMotion. CoreHaptics stays: the SDK has it for the remote.
+if(NOT VITA3K_PLATFORM_TVOS)
+	target_link_libraries(vita3k PRIVATE "-framework CoreMotion" "-framework CoreHaptics")
+endif()
 
 set_source_files_properties(ios/framework/Vita3KCore.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
+if(VITA3K_PLATFORM_TVOS)
+	set(VITA3K_FRAMEWORK_INFO_PLIST "${VITA3K_FRAMEWORK_DIR}/Info-tvos.plist")
+else()
+	set(VITA3K_FRAMEWORK_INFO_PLIST "${VITA3K_FRAMEWORK_DIR}/Info.plist")
+endif()
+
 set_target_properties(vita3k PROPERTIES
 	FRAMEWORK TRUE
-	MACOSX_FRAMEWORK_INFO_PLIST "${VITA3K_FRAMEWORK_DIR}/Info.plist"
+	MACOSX_FRAMEWORK_INFO_PLIST "${VITA3K_FRAMEWORK_INFO_PLIST}"
 	PUBLIC_HEADER "${VITA3K_FRAMEWORK_PUBLIC_HEADERS}"
 	INSTALL_NAME_DIR "@rpath"
 	BUILD_WITH_INSTALL_NAME_DIR TRUE

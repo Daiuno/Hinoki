@@ -82,10 +82,15 @@ enum SceAudioInErrorCode : uint32_t {
 
 EXPORT(int, sceAudioInGetAdopt, SceAudioInPortType portType) {
     TRACY_FUNC(sceAudioInGetAdopt, portType);
+#if defined(VITA3K_PLATFORM_TVOS)
+    (void)portType;
+    return 0;
+#else
     if (portType != SCE_AUDIO_IN_PORT_TYPE_VOICE && portType != SCE_AUDIO_IN_PORT_TYPE_RAW) {
         return RET_ERROR(SCE_AUDIO_IN_ERROR_INVALID_PORT_TYPE);
     }
     return 1;
+#endif
 }
 
 EXPORT(int, sceAudioInGetInput) {
@@ -135,6 +140,13 @@ EXPORT(int, sceAudioInInputWithInputDeviceState) {
 
 EXPORT(int, sceAudioInOpenPort, SceAudioInPortType portType, int grain, int freq, SceAudioInParam param) {
     TRACY_FUNC(sceAudioInOpenPort, portType, grain, freq, param);
+#if defined(VITA3K_PLATFORM_TVOS)
+    (void)portType;
+    (void)grain;
+    (void)freq;
+    (void)param;
+    return RET_ERROR(SCE_AUDIO_IN_ERROR_FATAL);
+#else
     if (emuenv.audio.in_port.running) {
         return RET_ERROR(SCE_AUDIO_IN_ERROR_PORT_FULL);
     }
@@ -176,6 +188,7 @@ EXPORT(int, sceAudioInOpenPort, SceAudioInPortType portType, int grain, int freq
     emuenv.audio.in_port.len_bytes = grain * 2;
     emuenv.audio.in_port.running = true;
     return PORT_ID;
+#endif
 }
 
 EXPORT(int, sceAudioInOpenPortForDiag) {
