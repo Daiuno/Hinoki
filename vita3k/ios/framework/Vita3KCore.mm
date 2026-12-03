@@ -83,6 +83,78 @@ static NSArray<Vita3KApp *> *wrap_apps(const std::vector<v3k_framework::AppInfo>
     return result;
 }
 
+static NSData *data_or_nil(const std::vector<uint8_t> &bytes) {
+    if (bytes.empty())
+        return nil;
+    return [NSData dataWithBytes:bytes.data() length:bytes.size()];
+}
+
+static Vita3KTrophyGrade trophy_grade(int grade) {
+    switch (grade) {
+    case static_cast<int>(Vita3KTrophyGradePlatinum):
+        return Vita3KTrophyGradePlatinum;
+    case static_cast<int>(Vita3KTrophyGradeGold):
+        return Vita3KTrophyGradeGold;
+    case static_cast<int>(Vita3KTrophyGradeSilver):
+        return Vita3KTrophyGradeSilver;
+    case static_cast<int>(Vita3KTrophyGradeBronze):
+        return Vita3KTrophyGradeBronze;
+    default:
+        return Vita3KTrophyGradeUnknown;
+    }
+}
+
+// MARK: - Vita3KTrophy
+
+@interface Vita3KTrophy ()
+- (instancetype)initWithInfo:(const v3k_framework::TrophyInfo &)info;
+@end
+
+@implementation Vita3KTrophy
+
+- (instancetype)initWithInfo:(const v3k_framework::TrophyInfo &)info {
+    if ((self = [super init])) {
+        _trophyID = info.id;
+        _name = to_ns(info.name);
+        _detail = to_ns(info.detail);
+        _grade = trophy_grade(info.grade);
+        _unlocked = info.unlocked;
+        _icon = data_or_nil(info.icon);
+    }
+    return self;
+}
+
+@end
+
+// MARK: - Vita3KTrophyCollection
+
+@interface Vita3KTrophyCollection ()
+- (instancetype)initWithInfo:(const v3k_framework::TrophyCollectionInfo &)info;
+@end
+
+@implementation Vita3KTrophyCollection
+
+- (instancetype)initWithInfo:(const v3k_framework::TrophyCollectionInfo &)info {
+    if ((self = [super init])) {
+        _communicationID = to_ns(info.communication_id);
+        _titleID = to_ns(info.title_id);
+        _title = to_ns(info.title);
+        _totalCount = info.total;
+        _unlockedCount = info.unlocked;
+        _platinumUnlockedCount = info.platinum_unlocked;
+        _goldUnlockedCount = info.gold_unlocked;
+        _silverUnlockedCount = info.silver_unlocked;
+        _bronzeUnlockedCount = info.bronze_unlocked;
+        NSMutableArray<Vita3KTrophy *> *trophies = [NSMutableArray arrayWithCapacity:info.trophies.size()];
+        for (const auto &trophy : info.trophies)
+            [trophies addObject:[[Vita3KTrophy alloc] initWithInfo:trophy]];
+        _trophies = trophies;
+    }
+    return self;
+}
+
+@end
+
 // MARK: - Vita3KMetalView
 
 @implementation Vita3KMetalView
@@ -443,6 +515,16 @@ static NSArray<Vita3KApp *> *wrap_apps(const std::vector<v3k_framework::AppInfo>
     if (![self ensureSetUp])
         return NO;
     return v3k_framework::delete_app(to_std(titleID));
+}
+
+- (NSArray<Vita3KTrophyCollection *> *)trophyCollectionsForTitleID:(NSString *)titleID {
+    if (![self ensureSetUp])
+        return @[];
+    const auto collections = v3k_framework::trophy_collections(to_std(titleID));
+    NSMutableArray<Vita3KTrophyCollection *> *result = [NSMutableArray arrayWithCapacity:collections.size()];
+    for (const auto &info : collections)
+        [result addObject:[[Vita3KTrophyCollection alloc] initWithInfo:info]];
+    return result;
 }
 
 // MARK: State

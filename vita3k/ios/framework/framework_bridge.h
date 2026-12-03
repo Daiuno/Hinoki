@@ -81,6 +81,31 @@ struct AppInfo {
     std::string icon_path;
 };
 
+struct TrophyInfo {
+    int id = 0;
+    std::string name;
+    std::string detail;
+    /// 1 platinum, 2 gold, 3 silver, 4 bronze. 0 is unknown.
+    int grade = 0;
+    bool unlocked = false;
+    /// Trophy PNG. Empty when the icon file is missing.
+    std::vector<uint8_t> icon;
+};
+
+struct TrophyCollectionInfo {
+    /// NP communication id, e.g. NPWR01234_00. One game can own several (base game and add-ons).
+    std::string communication_id;
+    std::string title_id;
+    std::string title;
+    int total = 0;
+    int unlocked = 0;
+    int platinum_unlocked = 0;
+    int gold_unlocked = 0;
+    int silver_unlocked = 0;
+    int bronze_unlocked = 0;
+    std::vector<TrophyInfo> trophies;
+};
+
 struct FirmwareInfo {
     bool preinstalled_package = false;
     bool main_firmware = false;
@@ -144,6 +169,9 @@ bool install_license_file(const std::string &path, std::string &error);
 std::vector<AppInfo> installed_apps();
 bool refresh_apps();
 bool delete_app(const std::string &title_id);
+/// Trophy sets written for this game. Empty until the game has opened its trophy context once.
+/// `title_id` is the title ID or the app folder name.
+std::vector<TrophyCollectionInfo> trophy_collections(const std::string &title_id);
 
 // MARK: Session
 

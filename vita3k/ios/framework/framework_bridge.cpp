@@ -38,11 +38,13 @@
 #include <emuenv/app_launch_request.h>
 #include <emuenv/state.h>
 #include <ime/functions.h>
+#include <io/state.h>
 #include <mem/functions.h>
 #include <modules/module_parent.h>
 #include <motion/event_handler.h>
 #include <motion/functions.h>
 #include <motion/state.h>
+#include <np/trophy/collection.h>
 #include <packages/functions.h>
 #include <packages/license.h>
 #include <packages/pkg.h>
@@ -252,6 +254,22 @@ AppInfo to_app_info(const app::AppEntry &entry) {
     info.app_path = entry.path;
     info.icon_path = entry.icon_path;
     return info;
+}
+
+std::vector<uint8_t> read_file_bytes(const std::string &path) {
+    if (path.empty())
+        return {};
+    std::ifstream in(fs::path(path), std::ios::binary);
+    if (!in)
+        return {};
+    return { std::istreambuf_iterator<char>(in), {} };
+}
+
+int unlocked_of_grade(const np::trophy::CollectionSnapshot &snapshot, np::trophy::SceNpTrophyGrade grade) {
+    const auto index = static_cast<size_t>(grade);
+    if (index >= snapshot.grade_unlocked.size())
+        return 0;
+    return snapshot.grade_unlocked[index];
 }
 
 std::optional<app::AppEntry> find_app(EmuEnvState &emuenv, const std::string &title_id) {
@@ -970,6 +988,61 @@ bool delete_app(const std::string &title_id) {
     app::delete_app(*emuenv, entry->path);
     app::scan_apps(*emuenv);
     return true;
+}
+
+std::vector<TrophyCollectionInfo> trophy_collections(const std::string &title_id) {
+    std::vector<TrophyCollectionInfo> result;
+    auto *emuenv = emuenv_ptr();
+    if (!emuenv || title_id.empty())
+        return result;
+    const auto entry = find_app(*emuenv, title_id);
+    if (!entry)
+        return result;
+
+    np::trophy::CollectionSource source;
+    source.io = &emuenv->io;
+    source.vita_fs_path = emuenv->vita_fs_path;
+    source.user_id = emuenv->io.user_id.empty() ? std::string("00") : emuenv->io.user_id;
+    source.lang = static_cast<uint32_t>(emuenv->cfg.sys_lang);
+
+    // Folder names under sce_sys/trophy are the NP communication ids (NPWR#####_##).
+    std::error_code ec;
+    std::vector<std::string> ids;
+    const fs::path trophy_root = emuenv->vita_fs_path / "ux0/app" / entry->path / "sce_sys/trophy";
+    for (const auto &dir : fs::directory_iterator(trophy_root, ec)) {
+        if (dir.is_directory(ec))
+            ids.push_back(dir.path().filename().string());
+    }
+    std::sort(ids.begin(), ids.end());
+
+    for (const auto &id : ids) {
+        np::trophy::CollectionSnapshot snapshot;
+        if (!np::trophy::load_collection(source, id, snapshot))
+            continue;
+        TrophyCollectionInfo info;
+        info.communication_id = snapshot.np_com_id;
+        info.title_id = entry->title_id;
+        info.title = snapshot.title;
+        info.total = snapshot.total;
+        info.unlocked = snapshot.unlocked;
+        info.platinum_unlocked = unlocked_of_grade(snapshot, np::trophy::SceNpTrophyGrade::SCE_NP_TROPHY_GRADE_PLATINUM);
+        info.gold_unlocked = unlocked_of_grade(snapshot, np::trophy::SceNpTrophyGrade::SCE_NP_TROPHY_GRADE_GOLD);
+        info.silver_unlocked = unlocked_of_grade(snapshot, np::trophy::SceNpTrophyGrade::SCE_NP_TROPHY_GRADE_SILVER);
+        info.bronze_unlocked = unlocked_of_grade(snapshot, np::trophy::SceNpTrophyGrade::SCE_NP_TROPHY_GRADE_BRONZE);
+        info.trophies.reserve(snapshot.trophies.size());
+        for (const auto &trophy : snapshot.trophies) {
+            TrophyInfo item;
+            item.id = trophy.id;
+            item.name = trophy.name;
+            item.detail = trophy.detail;
+            item.grade = trophy.grade;
+            item.unlocked = trophy.earned;
+            item.icon = read_file_bytes(trophy.icon_path);
+            info.trophies.push_back(std::move(item));
+        }
+        result.push_back(std::move(info));
+    }
+    return result;
 }
 
 // MARK: Session
