@@ -32,6 +32,8 @@ CPUStatePtr init_cpu(bool cpu_opt, SceUID thread_id, std::size_t processor_id, M
 // Guest code changed (a module loaded or unloaded, code patched): a JIT kept for reuse must forget
 // what it compiled before another thread gets it
 void note_guest_code_changed();
+/// A branch through a register that held 0. Returns LR when that call can just return, or 0 to stop the thread.
+uint32_t null_register_branch_return(uint32_t pc, uint32_t lr, const MemState &mem);
 // Destroys the JITs kept for reuse (game shutdown: their code caches go back to the pool)
 void flush_cpu_pool();
 CPUStop run(CPUState &state);

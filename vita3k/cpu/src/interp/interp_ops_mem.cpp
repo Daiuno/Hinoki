@@ -129,6 +129,13 @@ bool slow_write_exclusive(State *st, u32 vaddr, T value, T expected) {
         return cb.write_exclusive64(vaddr, value, expected);
 }
 
+// CDRAM is the lowest region a guest pointer can name. One compare, not taken for real RAM.
+constexpr u32 GUEST_RAM_FLOOR = 0x60000000u;
+
+inline bool below_guest_ram(u32 vaddr) {
+    return vaddr < GUEST_RAM_FLOOR;
+}
+
 // Host address of a guest access, or null when it has to go through the callbacks
 template <MemMode M>
 inline u8 *host_address(u8 *mem, u32 vaddr) {
@@ -200,16 +207,19 @@ inline void ensure_mapped(State *st, u32 vaddr, u32 bytes, bool write) {
         st->engine->callbacks().resolve_memory(vaddr + bytes - 1, write);
 }
 
-// Guest threads share this memory. A plain load can be treated as invariant across a spin,
-// so the waiter never observes the store that should release it. Relaxed atomics stay
-// visible to the compiler and compile to ordinary LDR/STR: guest loads and stores are not
-// acquire or release. DMB and exclusive accesses fence on their own.
+// Guest code was written for the Vita's in-order Cortex-A9. On that core a flag store that
+// follows a pointer store is observed in that order. Apple's CPUs, and the A19 in particular,
+// reorder relaxed accesses: a waiter can see the flag and still load a null pointer, branch
+// through it, and skip the store that would have cleared a spinlock. The workers then sit in
+// LDREX forever (Uncharted Golden Abyss). Acquire loads and release stores keep that order
+// without a fence on every instruction. A guest DMB is still its own barrier.
 template <typename T, MemMode M>
 inline T read(State *st, u8 *mem, u32 vaddr) {
     if (u8 *host = host_address<M>(mem, vaddr)) [[likely]] {
         if ((reinterpret_cast<uintptr_t>(host) % alignof(T)) == 0)
-            return __atomic_load_n(reinterpret_cast<const T *>(host), __ATOMIC_RELAXED);
+            return __atomic_load_n(reinterpret_cast<const T *>(host), __ATOMIC_ACQUIRE);
         T v;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
         __builtin_memcpy(&v, host, sizeof(T));
         return v;
     }
@@ -220,9 +230,11 @@ template <typename T, MemMode M>
 inline void write(State *st, u8 *mem, u32 vaddr, T value) {
     if (u8 *host = host_address<M>(mem, vaddr)) [[likely]] {
         if ((reinterpret_cast<uintptr_t>(host) % alignof(T)) == 0)
-            __atomic_store_n(reinterpret_cast<T *>(host), value, __ATOMIC_RELAXED);
-        else
+            __atomic_store_n(reinterpret_cast<T *>(host), value, __ATOMIC_RELEASE);
+        else {
             __builtin_memcpy(host, &value, sizeof(T));
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+        }
         return;
     }
     slow_write<T>(st, vaddr, value);
@@ -234,6 +246,15 @@ inline void write(State *st, u8 *mem, u32 vaddr, T value) {
 template <typename T, MemMode M>
 HANDLER(h_read) {
     const u32 vaddr = ld<u32>(st, op->a) + op->i0;
+    // Opening this as a zero page put 0 in the destination register; Uncharted then
+    // branched through it (PC 0). Real RAM never sits this low, so skip the fault path.
+    if (below_guest_ram(vaddr)) {
+        if constexpr (sizeof(T) == 8)
+            sto<u64>(st, op->d, 0);
+        else
+            sto<u32>(st, op->d, 0);
+        NEXT();
+    }
     ensure_mapped<M>(st, vaddr, sizeof(T), false);
     const T v = read<T, M>(st, mem, vaddr);
     if constexpr (sizeof(T) == 8)
@@ -246,6 +267,8 @@ HANDLER(h_read) {
 template <typename T, MemMode M>
 HANDLER(h_write) {
     const u32 vaddr = ld<u32>(st, op->a) + op->i0;
+    if (below_guest_ram(vaddr))
+        NEXT();
     const T v = static_cast<T>(ld<std::conditional_t<sizeof(T) == 8, u64, u32>>(st, op->b));
     ensure_mapped<M>(st, vaddr, sizeof(T), true);
     write<T, M>(st, mem, vaddr, v);
@@ -255,6 +278,14 @@ HANDLER(h_write) {
 template <typename T, MemMode M>
 HANDLER(h_xread) {
     const u32 vaddr = ld<u32>(st, op->a) + op->i0;
+    if (below_guest_ram(vaddr)) {
+        st->excl_valid = 0;
+        if constexpr (sizeof(T) == 8)
+            sto<u64>(st, op->d, 0);
+        else
+            sto<u32>(st, op->d, 0);
+        NEXT();
+    }
     ensure_mapped<M>(st, vaddr, sizeof(T), false);
     GlobalMonitor &table = monitor();
     table.lock();
@@ -277,6 +308,11 @@ HANDLER(h_xread) {
 template <typename T, MemMode M>
 HANDLER(h_xwrite) {
     const u32 vaddr = ld<u32>(st, op->a) + op->i0;
+    if (below_guest_ram(vaddr)) {
+        st->excl_valid = 0;
+        sto<u32>(st, op->d, 1);
+        NEXT();
+    }
     const T v = static_cast<T>(ld<std::conditional_t<sizeof(T) == 8, u64, u32>>(st, op->b));
     ensure_mapped<M>(st, vaddr, sizeof(T), true);
     GlobalMonitor &table = monitor();
@@ -284,24 +320,32 @@ HANDLER(h_xwrite) {
     const u32 slot = monitor_slot(st);
     u32 status = 1;
     if (table.addr[slot] == vaddr) {
-        for (u32 &reserved : table.addr) {
-            if (reserved == vaddr)
-                reserved = kNoReservation;
-        }
+        // Snapshot first. Clearing every reservation before the store made a failed STREX drop
+        // the other waiters' reservations too, so every contender retried and none stored.
         const T expected = static_cast<T>(table.value[slot]);
+        bool stored = false;
         if (u8 *host = host_address<M>(mem, vaddr)) [[likely]] {
             // A 4-byte-aligned LDREXD is a real guest pattern (tagged pointers). The atomic builtin faults on it.
             if ((reinterpret_cast<uintptr_t>(host) % alignof(T)) == 0) {
                 T *p = reinterpret_cast<T *>(host);
                 T seen = expected;
-                status = __atomic_compare_exchange_n(p, &seen, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
+                stored = __atomic_compare_exchange_n(p, &seen, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
             } else {
-                status = slow_write_exclusive<T>(st, vaddr, v, expected) ? 0 : 1;
+                stored = slow_write_exclusive<T>(st, vaddr, v, expected);
             }
         } else {
-            status = slow_write_exclusive<T>(st, vaddr, v, expected) ? 0 : 1;
+            stored = slow_write_exclusive<T>(st, vaddr, v, expected);
+        }
+        if (stored) {
+            for (u32 &reserved : table.addr) {
+                if (reserved == vaddr)
+                    reserved = kNoReservation;
+            }
+            status = 0;
         }
     }
+    // STREX clears this CPU's monitor whether or not the store happened.
+    table.addr[slot] = kNoReservation;
     st->excl_valid = 0;
     table.unlock();
     sto<u32>(st, op->d, status);

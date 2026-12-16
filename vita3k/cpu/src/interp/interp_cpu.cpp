@@ -145,7 +145,15 @@ public:
         if (invalid_access("read", addr))
             return 0;
         prepare_guest_access(*parent->mem, addr, sizeof(T), false);
-        const T ret = *Ptr<T>(addr).get(*parent->mem);
+        T *const host = Ptr<T>(addr).get(*parent->mem);
+        // Same order as the fast path: the Vita's in-order core never showed a later store first.
+        T ret;
+        if ((reinterpret_cast<uintptr_t>(host) % alignof(T)) == 0)
+            ret = __atomic_load_n(host, __ATOMIC_ACQUIRE);
+        else {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            ret = *host;
+        }
         if (cpu->log_mem)
             LOG_TRACE("Read uint{}_t at address: 0x{:x}, val = 0x{:x}", sizeof(T) * 8, addr, ret);
         return ret;
@@ -158,7 +166,13 @@ public:
         if (write_watch::hits(addr, sizeof(T)))
             report_watched_write(addr, value);
         prepare_guest_access(*parent->mem, addr, sizeof(T), true);
-        *Ptr<T>(addr).get(*parent->mem) = value;
+        T *const host = Ptr<T>(addr).get(*parent->mem);
+        if ((reinterpret_cast<uintptr_t>(host) % alignof(T)) == 0)
+            __atomic_store_n(host, value, __ATOMIC_RELEASE);
+        else {
+            *host = value;
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+        }
         if (cpu->log_mem)
             LOG_TRACE("Write uint{}_t at addr: 0x{:x}, val = 0x{:x}", sizeof(T) * 8, addr, value);
     }
@@ -198,6 +212,10 @@ public:
             cpu->set_pc(cpu->is_thumb_mode() ? pc | 1 : pc);
             break;
         case Exception::NoExecuteFault:
+            if (const uint32_t resume = null_register_branch_return(pc, cpu->get_lr(), *parent->mem)) {
+                cpu->set_pc(resume);
+                break;
+            }
             LOG_CRITICAL("PC is 0x{:x}, stopping thread {}\n{}", pc, parent->thread_id, cpu->save_context().description());
             [[fallthrough]];
         case Exception::WaitForInterrupt:

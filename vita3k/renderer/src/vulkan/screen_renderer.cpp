@@ -447,6 +447,11 @@ void ScreenRenderer::destroy_surface() {
 // drawables, and an endless wait here froze the game (and kept Quit from finishing). After a second
 // the frame is skipped and the swapchain rebuilt.
 static constexpr uint64_t next_image_timeout = 1'000'000'000ULL;
+// Same period as the Vita vblank (display.cpp). MoltenVK 1.4 returns a CAMetalLayerDrawable that was
+// already presented when the next image is acquired before the screen has retired it. Metal rejects
+// that second present, the command buffer never completes, and iOS then reports a GPU timeout and a
+// lost device (Uncharted Golden Abyss, while the boot overlay is presented on every spin).
+static constexpr std::chrono::nanoseconds present_pace{ 16'683'333 };
 #else
 static constexpr uint64_t next_image_timeout = std::numeric_limits<uint64_t>::max();
 #endif
@@ -528,6 +533,17 @@ bool ScreenRenderer::acquire_swapchain_image() {
         // shown: a new skip window starts with the next full queue
         skipping_since = {};
     }
+
+#ifdef __APPLE__
+    if (vsync && swapchain) {
+        using clock = std::chrono::steady_clock;
+        static clock::time_point next_present{};
+        const auto now = clock::now();
+        if (now < next_present)
+            std::this_thread::sleep_until(next_present);
+        next_present = clock::now() + present_pace;
+    }
+#endif
 
     const auto acquire_start = std::chrono::steady_clock::now();
     if (swapchain)

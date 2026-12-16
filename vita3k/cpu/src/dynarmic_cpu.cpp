@@ -16,6 +16,7 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include "cpu/common.h"
+#include <cpu/functions.h>
 #include <cpu/impl/dynarmic_cpu.h>
 #include <cpu/state.h>
 #include <util/address_space.h>
@@ -821,6 +822,10 @@ public:
             cpu->set_pc(cpu->is_thumb_mode() ? pc | 1 : pc);
             break;
         case Dynarmic::A32::Exception::NoExecuteFault:
+            if (const uint32_t resume = null_register_branch_return(pc, cpu->get_lr(), *parent->mem)) {
+                cpu->set_pc(resume);
+                break;
+            }
             LOG_CRITICAL("PC is 0x{:x}, stopping thread {}\n{}", pc, parent->thread_id, cpu->save_context().description());
             [[fallthrough]];
         case Dynarmic::A32::Exception::WaitForInterrupt:

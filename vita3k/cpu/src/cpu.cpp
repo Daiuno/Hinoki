@@ -23,6 +23,7 @@
 #include <cpu/impl/interp_cpu.h>
 #endif
 #include <cpu/state.h>
+#include <mem/functions.h>
 #include <mem/ptr.h>
 #include <util/log.h>
 #include <util/types.h>
@@ -107,6 +108,24 @@ constexpr std::size_t MAX_POOLED_CPUS = 8;
 
 void note_guest_code_changed() {
     guest_code_generation.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint32_t null_register_branch_return(uint32_t pc, uint32_t lr, const MemState &mem) {
+    // Fetch of the null page. The register was loaded from unmapped memory and used as a target
+    // (Uncharted: Golden Abyss). Continue at LR, which is the call site, instead of killing the thread.
+    if (pc >= 0x1000)
+        return 0;
+    const uint32_t ret = lr & ~1u;
+    if (ret < 0x60000000u || !is_valid_addr(mem, ret))
+        return 0;
+    thread_local int left = 64;
+    if (left <= 0)
+        return 0;
+    --left;
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed))
+        LOG_WARN("Branch through a null register at PC 0x{:X}: returning to LR 0x{:08X}", pc, lr);
+    return lr;
 }
 
 static void delete_cpu_state(CPUState *state) {

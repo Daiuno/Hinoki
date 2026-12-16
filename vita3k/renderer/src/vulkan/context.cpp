@@ -85,10 +85,11 @@ void VKState::wait_thread_function(const MemState &mem) {
                                // same as in handle_sync_surface_data
                                std::unique_lock<std::mutex> lock(notification_mutex);
 
+                               // Release, so a guest spin that reloads the word cannot keep the value from before the store.
                                if (request.notifications[0].address)
-                                   *request.notifications[0].address.get(mem) = request.notifications[0].value;
+                                   __atomic_store_n(request.notifications[0].address.get(mem), request.notifications[0].value, __ATOMIC_RELEASE);
                                if (request.notifications[1].address)
-                                   *request.notifications[1].address.get(mem) = request.notifications[1].value;
+                                   __atomic_store_n(request.notifications[1].address.get(mem), request.notifications[1].value, __ATOMIC_RELEASE);
 
                                // unlocking before a notify should be faster
                                lock.unlock();
