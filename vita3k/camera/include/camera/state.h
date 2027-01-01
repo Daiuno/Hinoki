@@ -19,8 +19,11 @@
 
 #include "camera.h"
 
+#include <mutex>
+
 struct CameraState {
-    // Put variable used by app here
+    // Keep guest buffer selection and frame delivery together across stop/close.
+    std::mutex mutex;
     SceCameraDevice active_camera{ SCE_CAMERA_DEVICE_UNKNOWN };
     Camera cameras[2];
     Camera *front() { return &cameras[SCE_CAMERA_DEVICE_FRONT]; }

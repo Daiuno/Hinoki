@@ -27,6 +27,7 @@
 #include <app/functions.h>
 #include <app/session_controller.h>
 #include <audio/state.h>
+#include <camera/state.h>
 #include <compat/functions.h>
 #include <config/functions.h>
 #include <config/state.h>
@@ -906,7 +907,10 @@ bool install_file(const std::string &path, const std::string &zrif, const Progre
         for (const auto &entry : app::get_apps(*emuenv))
             before.insert(entry.path);
 
-        if (ext == ".pkg") {
+        if (fs::is_directory(file)) {
+            if (!install_game_folder(*emuenv, file, error))
+                return false;
+        } else if (ext == ".pkg") {
             std::string license = zrif;
             if (license.empty()) {
                 fs::path zrif_path = file;
@@ -1269,6 +1273,14 @@ void set_audio_output_enabled(bool enabled) {
 void set_drawable_size(int width, int height) {
     g().drawable_w = std::max(width, 0);
     g().drawable_h = std::max(height, 0);
+}
+
+void set_camera_rotation(int degrees) {
+    if (auto *emuenv = emuenv_ptr()) {
+        // Front-facing frames turn in the opposite direction from the landscape basis.
+        emuenv->camera.back()->rotation.store(degrees, std::memory_order_relaxed);
+        emuenv->camera.front()->rotation.store((360 - degrees) % 360, std::memory_order_relaxed);
+    }
 }
 
 Viewport viewport() {

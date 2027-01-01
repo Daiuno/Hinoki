@@ -186,6 +186,7 @@ void set_app_active(bool active);
 /// Closes or reopens the game's audio device. Can block for seconds on iOS: call it off the main thread.
 void set_audio_output_enabled(bool enabled);
 void set_drawable_size(int width, int height);
+void set_camera_rotation(int degrees);
 Viewport viewport();
 uint32_t fps();
 std::string running_title_id();

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <mem/ptr.h>
 #include <util/log.h>
 #include <util/types.h>
@@ -330,10 +331,11 @@ class Camera {
 public:
     class CameraImpl;
     std::unique_ptr<CameraImpl> pImpl; // opaque type here
-    CameraType type;
+    CameraType type{ SolidColor };
+    std::atomic<int> rotation{ 0 };
     std::string id;
     std::string image;
-    uint32_t color;
+    uint32_t color{};
 
     SceCameraInfo info;
     bool is_opened{};

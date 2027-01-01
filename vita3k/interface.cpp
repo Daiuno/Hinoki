@@ -536,6 +536,28 @@ static std::vector<fs::path> get_contents_path(const fs::path &path) {
     return contents_path;
 }
 
+static bool copy_content(EmuEnvState &emuenv, const fs::path &content_path, const fs::path &dst_path, bool merged_mai = false, std::string *error = nullptr) {
+    if (!fs_utils::copy_directory_contents(content_path, dst_path)) {
+        LOG_ERROR("Failed to copy directory to: {}", dst_path);
+        return false;
+    }
+
+    // The bundled Mai loader can hang before producing its first frame. Use the
+    // original executable shipped alongside it, only in the installed copy.
+    if (merged_mai)
+        fs::copy_file(content_path / "mai_moe/eboot_origin.bin", dst_path / "eboot.bin", fs::copy_options::overwrite_existing);
+
+    if (fs::exists(dst_path / "sce_sys/package/") && !is_nonpdrm(emuenv, dst_path, error))
+        return false;
+
+    if (!copy_path(dst_path, emuenv.vita_fs_path, emuenv.app_info.app_title_id, emuenv.app_info.app_category))
+        return false;
+
+    LOG_INFO("{} [{}] installed successfully!", emuenv.app_info.app_title, emuenv.app_info.app_title_id);
+
+    return true;
+}
+
 static bool install_content(EmuEnvState &emuenv, const fs::path &content_path) {
     const auto sfo_path{ content_path / "sce_sys/param.sfo" };
     const auto theme_path{ content_path / "theme.xml" };
@@ -562,19 +584,63 @@ static bool install_content(EmuEnvState &emuenv, const fs::path &content_path) {
         return false;
     }
 
-    if (!fs_utils::copy_directory_contents(content_path, dst_path)) {
-        LOG_ERROR("Failed to copy directory to: {}", dst_path);
+    return copy_content(emuenv, content_path, dst_path);
+}
+
+static bool is_merged_mai(const fs::path &root) {
+    const auto mai = root / "mai_moe";
+    return fs::is_regular_file(root / "eboot.bin")
+        && fs::is_regular_file(mai / "eboot_origin.bin") && fs::file_size(mai / "eboot_origin.bin") > 0
+        && fs::is_regular_file(mai / "mai.suprx") && fs::is_regular_file(mai / "load_type.mai")
+        && fs::is_directory(root / "Data") && !fs::is_empty(root / "Data")
+        && !fs::exists(root / "sce_pfs") && !fs::exists(root / "sce_sys/package");
+}
+
+bool install_game_folder(EmuEnvState &emuenv, const fs::path &path, std::string &error) {
+    vfs::FileBuffer buffer;
+    auto &info = emuenv.app_info;
+    if (!fs_utils::read_data(path / "sce_sys/param.sfo", buffer)
+        || !sfo::get_param_info(info, buffer, emuenv.cfg.sys_lang)) {
+        error = "Could not read sce_sys/param.sfo.";
+        return false;
+    }
+    const auto &id = info.app_title_id;
+    const auto &content = info.app_content_id;
+    const auto valid_id = [](const std::string &value) {
+        return value.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == std::string::npos;
+    };
+    if (id.size() != 9 || !valid_id(id)
+        || (info.app_category != "gd" && info.app_category != "gp" && info.app_category != "ac")
+        || (!content.empty() && (content.size() != 36 || !valid_id(content) || content.substr(7, 9) != id))
+        || (info.app_category == "ac" && content.empty())) {
+        error = "Invalid game folder metadata.";
         return false;
     }
 
-    if (fs::exists(dst_path / "sce_sys/package/") && !is_nonpdrm(emuenv, dst_path))
+    auto dest = emuenv.vita_fs_path / "ux0";
+    const auto app = dest / "app" / id;
+    const bool installed = fs::is_regular_file(app / "eboot.bin") && fs::is_regular_file(app / "sce_sys/param.sfo");
+    const bool merged_mai = info.app_category == "gp" && is_merged_mai(path);
+    if (merged_mai && !fs::exists(app)) {
+        // The SFO in a merged dump still describes a patch. Preserve that file.
+        LOG_INFO("Installing self-contained Mai folder {} as an app", id);
+        info.app_category = "gd";
+    }
+    if (info.app_category != "gd" && !installed) {
+        error = fmt::format("Install the matching base game ({}) first.", id);
         return false;
-
-    if (!copy_path(dst_path, emuenv.vita_fs_path, emuenv.app_info.app_title_id, emuenv.app_info.app_category))
+    }
+    // Never let a folder import remove a previously installed title.
+    if ((info.app_category == "gd" && !fs::is_regular_file(path / "eboot.bin"))
+        || !set_content_path(emuenv, false, dest) || fs::exists(dest)) {
+        error = "Missing game executable or destination already in use.";
         return false;
-
-    LOG_INFO("{} [{}] installed successfully!", emuenv.app_info.app_title, emuenv.app_info.app_title_id);
-
+    }
+    if (!copy_content(emuenv, path, dest, merged_mai, &error)) {
+        if (error.empty())
+            error = "The game folder could not be installed.";
+        return false;
+    }
     return true;
 }
 

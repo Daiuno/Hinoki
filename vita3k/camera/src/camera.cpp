@@ -56,7 +56,6 @@ public:
     SDL_SurfacePtr frame;
     SDL_PixelFormat format;
     SDL_Colorspace colorspace;
-    std::mutex frame_mutex;
 };
 
 Camera::Camera()
@@ -184,8 +183,6 @@ static bool init_solid_color(Camera *self) {
 }
 
 static void refresh_camera_image(Camera *self) {
-    const std::lock_guard lock(self->pImpl->frame_mutex);
-
     self->pImpl->sdl_camera.reset();
     self->pImpl->frame.reset();
 #if !defined(VITA3K_PLATFORM_TVOS)
@@ -242,6 +239,8 @@ int Camera::open(SceCameraInfo *info, uint64_t base_tick, uint64_t start_tick) {
     this->is_opened = true;
     this->info = {};
     memcpy(&(this->info), info, std::min<size_t>(sizeof(SceCameraInfo), info->size));
+    if (info->size < sizeof(SceCameraInfo))
+        this->info.buffer = SCE_CAMERA_BUFFER_SETBYOPEN;
     switch (this->info.format) {
     case SCE_CAMERA_FORMAT_YUV420_PLANE: // YUV 4:2:0 planar
         this->pImpl->format = SDL_PIXELFORMAT_YV12;
@@ -280,11 +279,33 @@ int Camera::start() {
     refresh_camera_image(this);
     this->is_started = true;
     this->frame_idx = 0;
+    next_frame_timestamp_us = 0;
     return 0;
 }
 
+static SDL_SurfacePtr copy_camera_frame(SDL_Surface *source, int rotation) {
+    if (!rotation)
+        return SDL_SurfacePtr(SDL_DuplicateSurface(source));
+
+    // Rotate in RGB, then center-crop to keep the Vita's fixed frame size and face proportions.
+    SDL_SurfacePtr rgb(SDL_ConvertSurface(source, SDL_PIXELFORMAT_RGBA32));
+    if (!rgb)
+        return {};
+    SDL_SurfacePtr rotated(SDL_RotateSurface(rgb.get(), static_cast<float>(rotation)));
+    if (!rotated)
+        return {};
+    if (rotation == 90 || rotation == 270) {
+        const int height = rotated->w * source->h / source->w;
+        const SDL_Rect crop{ 0, (rotated->h - height) / 2, rotated->w, height };
+        if (!SDL_StretchSurface(rotated.get(), &crop, rgb.get(), nullptr, SDL_SCALEMODE_LINEAR))
+            return {};
+    } else {
+        rgb = std::move(rotated);
+    }
+    return SDL_SurfacePtr(SDL_ConvertSurfaceAndColorspace(rgb.get(), source->format, nullptr, SDL_GetSurfaceColorspace(source), 0));
+}
+
 int Camera::read(SceCameraRead *read, void *pIBase, void *pUBase, void *pVBase, SceSize sizeIBase, SceSize sizeUBase, SceSize sizeVBase) {
-    const std::lock_guard lock(pImpl->frame_mutex);
     constexpr uint64_t minimal_delay_ns = SDL_NS_PER_US; // arbitrary value
     uint64_t sdl_current_time_ns = SDL_GetTicksNS();
     uint64_t sdl_current_time_us = sdl_current_time_ns / SDL_NS_PER_US;
@@ -324,9 +345,9 @@ int Camera::read(SceCameraRead *read, void *pIBase, void *pUBase, void *pVBase, 
         if (next_surface)
             SDL_ReleaseCameraFrame(pImpl->sdl_camera.get(), next_surface);
         if (surface) {
-            pImpl->frame.reset(SDL_DuplicateSurface(surface));
+            pImpl->frame = copy_camera_frame(surface, rotation.load(std::memory_order_relaxed));
             SDL_ReleaseCameraFrame(pImpl->sdl_camera.get(), surface);
-            LOG_ERROR_IF(!pImpl->frame, "Failed to duplicate camera surface: {}", SDL_GetError());
+            LOG_ERROR_IF(!pImpl->frame, "Failed to copy camera frame: {}", SDL_GetError());
             last_frame_timestamp_us = timestampNS / SDL_NS_PER_US + tick_diff_us;
         }
     }
@@ -339,8 +360,8 @@ int Camera::read(SceCameraRead *read, void *pIBase, void *pUBase, void *pVBase, 
             sizeUBase = std::min(sizeUBase, (SceSize)(pImpl->frame->pitch * pImpl->frame->h / 4));
             sizeVBase = std::min(sizeVBase, (SceSize)(pImpl->frame->pitch * pImpl->frame->h / 4));
             memcpy(pIBase, reinterpret_cast<uint8_t *>(pImpl->frame->pixels), sizeIBase);
-            memcpy(pVBase, reinterpret_cast<uint8_t *>(pImpl->frame->pixels) + (pImpl->frame->pitch * pImpl->frame->h), sizeUBase);
-            memcpy(pUBase, reinterpret_cast<uint8_t *>(pImpl->frame->pixels) + (pImpl->frame->pitch * pImpl->frame->h * 5 / 4), sizeVBase);
+            memcpy(pVBase, reinterpret_cast<uint8_t *>(pImpl->frame->pixels) + (pImpl->frame->pitch * pImpl->frame->h), sizeVBase);
+            memcpy(pUBase, reinterpret_cast<uint8_t *>(pImpl->frame->pixels) + (pImpl->frame->pitch * pImpl->frame->h * 5 / 4), sizeUBase);
         } else if (this->info.format == SCE_CAMERA_FORMAT_YUV422_PLANE) {
             // convert SDL_PIXELFORMAT_YUY2 Y0+U0+Y1+V0 to planar format
             const int width = pImpl->frame->w;
@@ -387,7 +408,7 @@ int Camera::read(SceCameraRead *read, void *pIBase, void *pUBase, void *pVBase, 
 }
 
 int Camera::close() {
-    this->is_started = false;
+    stop();
     this->is_opened = false;
     return 0;
 }
@@ -411,6 +432,7 @@ void Camera::update_config(int type, const std::string &id, const std::string &i
 }
 
 void CameraState::deinit() {
+    const std::lock_guard lock(mutex);
     for (auto &cam : cameras) {
         if (cam.is_started)
             cam.stop();

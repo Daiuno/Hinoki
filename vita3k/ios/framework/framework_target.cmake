@@ -25,6 +25,7 @@ target_include_directories(vita3k PRIVATE
 	"${VITA3K_FRAMEWORK_DIR}/include"
 )
 target_link_libraries(vita3k PRIVATE
+	camera
 	cpu
 	net
 	SDL3::SDL3

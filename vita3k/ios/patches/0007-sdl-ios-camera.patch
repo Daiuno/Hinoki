@@ -1,0 +1,160 @@
+diff --git a/src/camera/coremedia/SDL_camera_coremedia.m b/src/camera/coremedia/SDL_camera_coremedia.m
+--- a/src/camera/coremedia/SDL_camera_coremedia.m
++++ b/src/camera/coremedia/SDL_camera_coremedia.m
+@@ -29,7 +29,8 @@
+ #import <AVFoundation/AVFoundation.h>
+ #import <CoreMedia/CoreMedia.h>
+
+-#if defined(SDL_PLATFORM_IOS) && !defined(SDL_PLATFORM_TVOS)
++// Hinoki ignores rotation metadata. Keep UIKit off the capture queue.
++#if defined(SDL_PLATFORM_IOS) && !defined(SDL_PLATFORM_TVOS) && !defined(VITA3K_PLATFORM_IOS)
+ #define USE_UIKIT_DEVICE_ROTATION
+ #endif
+
+@@ -129,19 +130,22 @@
+
+     - (void) captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer fromConnection:(AVCaptureConnection *)connection
+     {
+-        SDL_Camera *device = self.device;
+-        if (!device || !device->hidden) {
+-            return;  // oh well.
+-        }
+-
+-        if (!CheckCameraPermissions(device)) {
+-            return;  // nothing to do right now, dump what is probably a completely black frame.
+-        }
+-
+-        SDLPrivateCameraData *hidden = (__bridge SDLPrivateCameraData *) device->hidden;
+-        hidden.current_sample = sampleBuffer;
+-        SDL_CameraThreadIterate(device);
+-        hidden.current_sample = NULL;
++        // Hinoki: close holds the device lock while stopping capture. Drop a busy frame
++        // instead of waiting here, and keep the surfaces alive through SDL's conversion.
++        SDL_Camera *device;
++        @synchronized (self) {
++            device = self.device;
++            if (!device || !SDL_TryLockMutex(device->lock)) {
++                return;
++            }
++        }
++        if (device->hidden && CheckCameraPermissions(device)) {
++            SDLPrivateCameraData *hidden = (__bridge SDLPrivateCameraData *) device->hidden;
++            hidden.current_sample = sampleBuffer;
++            SDL_CameraThreadIterate(device);
++            hidden.current_sample = NULL;
++        }
++        SDL_UnlockMutex(device->lock);
+     }
+
+     - (void)captureOutput:(AVCaptureOutput *)output didDropSampleBuffer:(CMSampleBufferRef)sampleBuffer fromConnection:(AVCaptureConnection *)connection
+@@ -174,6 +178,19 @@
+     }
+
+     CVImageBufferRef image = CMSampleBufferGetImageBuffer(sample_buffer);  // does not retain `image` (and we don't want it to).
++#ifdef VITA3K_PLATFORM_IOS
++    // SDL sizes its conversion surfaces from the negotiated format, even during a format change.
++    if (!image || CVPixelBufferGetWidth(image) != (size_t)frame->w ||
++        CVPixelBufferGetHeight(image) != (size_t)frame->h) {
++        return SDL_CAMERA_FRAME_SKIP;
++    }
++    SDL_PixelFormat pixel_format;
++    SDL_Colorspace colorspace;
++    CoreMediaFormatToSDL(CVPixelBufferGetPixelFormatType(image), &pixel_format, &colorspace);
++    if (pixel_format != frame->format) {
++        return SDL_CAMERA_FRAME_SKIP;
++    }
++#endif
+     const int numPlanes = (int) CVPixelBufferGetPlaneCount(image);
+     const int planar = (int) CVPixelBufferIsPlanar(image);
+
+@@ -186,7 +203,9 @@
+     #endif
+
+     // !!! FIXME: this currently copies the data to the surface (see FIXME about non-contiguous planar surfaces, but in theory we could just keep this locked until ReleaseFrame...
+-    CVPixelBufferLockBaseAddress(image, 0);
++    if (CVPixelBufferLockBaseAddress(image, 0) != kCVReturnSuccess) {
++        return SDL_CAMERA_FRAME_SKIP;
++    }
+
+     frame->w = (int)CVPixelBufferGetWidth(image);
+     frame->h = (int)CVPixelBufferGetHeight(image);
+@@ -278,6 +297,10 @@
+         #endif
+
+         SDLPrivateCameraData *hidden = (SDLPrivateCameraData *) CFBridgingRelease(device->hidden);
++        // Invalidate callbacks already queued before the camera can be closed or reused.
++        @synchronized (hidden.delegate) {
++            hidden.delegate.device = NULL;
++        }
+         device->hidden = NULL;
+
+         AVCaptureSession *session = hidden.session;
+@@ -388,7 +411,15 @@
+         return SDL_SetError("Failed to allocate/init AVCaptureSession");
+     }
+
++#ifdef VITA3K_PLATFORM_IOS
++    // A quality preset can override the active format selected above.
++    if (![session canSetSessionPreset:AVCaptureSessionPresetInputPriority]) {
++        return SDL_SetError("Cannot keep the requested camera format");
++    }
++    session.sessionPreset = AVCaptureSessionPresetInputPriority;
++#else
+     session.sessionPreset = AVCaptureSessionPresetHigh;
++#endif
+ #if defined(SDL_PLATFORM_IOS)
+     if (@available(iOS 10.0, tvOS 17.0, *)) {
+         session.automaticallyConfiguresCaptureDeviceForWideColor = NO;
+@@ -406,11 +437,18 @@
+         return SDL_SetError("Cannot create AVCaptureVideoDataOutput");
+     }
+
++#ifdef VITA3K_PLATFORM_IOS
++    // Request native buffers. Explicit dimensions are invalid on iOS 15 and can conflict
++    // with the connection orientation or aspect ratio on newer systems.
++    output.automaticallyConfiguresOutputBufferDimensions = NO;
++    output.videoSettings = @{};
++#else
+     output.videoSettings = @{
+         (id)kCVPixelBufferWidthKey : @(spec->width),
+         (id)kCVPixelBufferHeightKey : @(spec->height),
+         (id)kCVPixelBufferPixelFormatTypeKey : @(CMFormatDescriptionGetMediaSubType([spec_format formatDescription]))
+     };
++#endif
+
+     char threadname[64];
+     SDL_GetCameraThreadName(device, threadname, sizeof (threadname));
+@@ -436,6 +474,14 @@
+     }
+     [session addOutput:output];
+
++    [session beginConfiguration];
++#ifdef VITA3K_PLATFORM_IOS
++    // Normalize both sensors to the same landscape basis before the core rotates the frame.
++    AVCaptureConnection *video = [output connectionWithMediaType:AVMediaTypeVideo];
++    if (video.isVideoOrientationSupported) {
++        video.videoOrientation = AVCaptureVideoOrientationLandscapeRight;
++    }
++#endif
+     // Try to set the frame rate on the device (preferred modern approach)
+     if ([avdevice lockForConfiguration:nil]) {
+         @try {
+@@ -519,6 +565,18 @@
+             int min_numerator = 0, min_denominator = 1;
+             int max_numerator = 0, max_denominator = 1;
+
++#ifdef VITA3K_PLATFORM_IOS
++            // SDL chooses the nearest listed rate. Endpoints alone turn 30 fps into 1 on a 1-60 range.
++            static const int vita_rates[][2] = {
++                {375, 100}, {5, 1}, {75, 10}, {10, 1}, {15, 1}, {20, 1}, {30, 1}, {60, 1}, {120, 1}
++            };
++            for (size_t i = 0; i < SDL_arraysize(vita_rates); ++i) {
++                const double fps = (double)vita_rates[i][0] / vita_rates[i][1];
++                if (fps > framerate.minFrameRate && fps < framerate.maxFrameRate) {
++                    SDL_AddCameraFormat(add_data, device_format, device_colorspace, w, h, vita_rates[i][0], vita_rates[i][1]);
++                }
++            }
++#endif
+             SDL_CalculateFraction(framerate.minFrameRate, &min_numerator, &min_denominator);
+             SDL_AddCameraFormat(add_data, device_format, device_colorspace, w, h, min_numerator, min_denominator);
+             SDL_CalculateFraction(framerate.maxFrameRate, &max_numerator, &max_denominator);

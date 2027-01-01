@@ -200,6 +200,22 @@ static Vita3KTrophyGrade trophy_grade(int grade) {
 }
 
 - (void)reportDrawableSize {
+#if !TARGET_OS_TV
+    // Read the game window's orientation on the main thread, including after rotation.
+    UIWindowScene *scene = self.window.windowScene;
+    UIInterfaceOrientation orientation;
+    if (@available(iOS 16.0, *))
+        orientation = scene.effectiveGeometry.interfaceOrientation;
+    else
+        orientation = scene.interfaceOrientation;
+    switch (orientation) {
+    case UIInterfaceOrientationPortrait: v3k_framework::set_camera_rotation(90); break;
+    case UIInterfaceOrientationPortraitUpsideDown: v3k_framework::set_camera_rotation(270); break;
+    case UIInterfaceOrientationLandscapeLeft: v3k_framework::set_camera_rotation(180); break;
+    case UIInterfaceOrientationLandscapeRight: v3k_framework::set_camera_rotation(0); break;
+    default: break;
+    }
+#endif
     const CGFloat scale = self.layer.contentsScale;
     const int width = static_cast<int>(self.bounds.size.width * scale);
     const int height = static_cast<int>(self.bounds.size.height * scale);

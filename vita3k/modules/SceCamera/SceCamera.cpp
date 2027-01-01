@@ -63,12 +63,13 @@ EXPORT(int, sceCameraOpen, SceCameraDevice devnum, SceCameraInfo *pInfo) {
         return RET_ERROR(SCE_CAMERA_ERROR_BAD_FRAMERATE);
     }
 
-    // Validate buffer type
-    if (pInfo->buffer != SCE_CAMERA_BUFFER_SETBYOPEN && pInfo->buffer != SCE_CAMERA_BUFFER_SETBYREAD)
+    // Older callers omit the trailing buffer mode and supply their buffers at open.
+    const auto buffer = pInfo->size == sizeof(SceCameraInfo) ? pInfo->buffer : SCE_CAMERA_BUFFER_SETBYOPEN;
+    if (buffer != SCE_CAMERA_BUFFER_SETBYOPEN && buffer != SCE_CAMERA_BUFFER_SETBYREAD)
         return RET_ERROR(SCE_CAMERA_ERROR_PARAM);
 
     // Validate buffer pointers and sizes for SETBYOPEN mode
-    if (pInfo->size < sizeof(SceCameraInfo) || pInfo->buffer == SCE_CAMERA_BUFFER_SETBYOPEN) {
+    if (buffer == SCE_CAMERA_BUFFER_SETBYOPEN) {
         if (!pInfo->pIBase || pInfo->sizeIBase == 0)
             return RET_ERROR(SCE_CAMERA_ERROR_PARAM);
         if (pInfo->format == SCE_CAMERA_FORMAT_YUV420_PLANE || pInfo->format == SCE_CAMERA_FORMAT_YUV422_PLANE) {
@@ -115,6 +116,7 @@ EXPORT(int, sceCameraOpen, SceCameraDevice devnum, SceCameraInfo *pInfo) {
         return RET_ERROR(SCE_CAMERA_ERROR_RESOLUTION_UNKNOWN);
     }
 
+    const std::lock_guard lock(emuenv.camera.mutex);
     auto &camera = emuenv.camera.cameras[devnum];
     if (camera.is_opened) {
         return RET_ERROR(SCE_CAMERA_ERROR_ALREADY_OPEN);
@@ -135,6 +137,7 @@ EXPORT(int, sceCameraClose, SceCameraDevice devnum) {
         return RET_ERROR(SCE_CAMERA_ERROR_NOT_MOUNTED);
     if (devnum != SCE_CAMERA_DEVICE_BACK && devnum != SCE_CAMERA_DEVICE_FRONT)
         return RET_ERROR(SCE_CAMERA_ERROR_PARAM);
+    const std::lock_guard lock(emuenv.camera.mutex);
     auto &camera = emuenv.camera.cameras[devnum];
     if (!camera.is_opened) {
         return RET_ERROR(SCE_CAMERA_ERROR_NOT_OPEN);
@@ -148,6 +151,7 @@ EXPORT(int, sceCameraStart, SceCameraDevice devnum) {
         return RET_ERROR(SCE_CAMERA_ERROR_NOT_MOUNTED);
     if (devnum != SCE_CAMERA_DEVICE_BACK && devnum != SCE_CAMERA_DEVICE_FRONT)
         return RET_ERROR(SCE_CAMERA_ERROR_PARAM);
+    const std::lock_guard lock(emuenv.camera.mutex);
     auto &camera = emuenv.camera.cameras[devnum];
     if (!camera.is_opened) {
         return RET_ERROR(SCE_CAMERA_ERROR_NOT_OPEN);
@@ -164,6 +168,7 @@ EXPORT(int, sceCameraStop, SceCameraDevice devnum) {
         return RET_ERROR(SCE_CAMERA_ERROR_NOT_MOUNTED);
     if (devnum != SCE_CAMERA_DEVICE_BACK && devnum != SCE_CAMERA_DEVICE_FRONT)
         return RET_ERROR(SCE_CAMERA_ERROR_PARAM);
+    const std::lock_guard lock(emuenv.camera.mutex);
     auto &camera = emuenv.camera.cameras[devnum];
     if (!camera.is_opened) {
         return RET_ERROR(SCE_CAMERA_ERROR_NOT_OPEN);
@@ -192,40 +197,40 @@ EXPORT(int, sceCameraRead, SceCameraDevice devnum, SceCameraRead *pRead) {
         memcpy(&read, pRead, std::min<size_t>(pRead->size, sizeof(SceCameraRead)));
         pRead = &read;
     }
+    const std::lock_guard lock(emuenv.camera.mutex);
     auto &camera = emuenv.camera.cameras[devnum];
     if (!camera.is_opened)
         return RET_ERROR(SCE_CAMERA_ERROR_NOT_OPEN);
     if (!camera.is_started)
         return RET_ERROR(SCE_CAMERA_ERROR_NOT_START);
-    void *pIBase;
-    void *pUBase;
-    void *pVBase;
-    SceSize sizeIBase;
-    SceSize sizeUBase;
-    SceSize sizeVBase;
-    if (camera.info.buffer == SCE_CAMERA_BUFFER_SETBYREAD) {
-        pIBase = pRead->pIBase.get(emuenv.mem);
-        pUBase = pRead->pUBase.get(emuenv.mem);
-        pVBase = pRead->pVBase.get(emuenv.mem);
-        sizeIBase = pRead->sizeIBase;
-        sizeUBase = pRead->sizeUBase;
-        sizeVBase = pRead->sizeVBase;
-        if (!pIBase || sizeIBase == 0)
-            return RET_ERROR(SCE_CAMERA_ERROR_PARAM);
-        if (camera.info.format == SCE_CAMERA_FORMAT_YUV420_PLANE || camera.info.format == SCE_CAMERA_FORMAT_YUV422_PLANE) {
-            if (!pUBase || sizeUBase == 0 || !pVBase || sizeVBase == 0)
-                return RET_ERROR(SCE_CAMERA_ERROR_PARAM);
-        }
-    } else {
-        pIBase = camera.info.pIBase.get(emuenv.mem);
-        pUBase = camera.info.pUBase.get(emuenv.mem);
-        pVBase = camera.info.pVBase.get(emuenv.mem);
-        sizeIBase = camera.info.sizeIBase;
-        sizeUBase = camera.info.sizeUBase;
-        sizeVBase = camera.info.sizeVBase;
-    }
-    auto res = camera.read(pRead, pIBase, pUBase, pVBase, sizeIBase, sizeUBase, sizeVBase);
-    return res;
+
+    const auto &info = camera.info;
+    const bool by_read = info.buffer == SCE_CAMERA_BUFFER_SETBYREAD;
+    const auto valid_buffer = [&](Ptr<void> base, SceSize size) {
+        const Address end = base.address() + size;
+        return base && end > base.address() && is_valid_addr_range(emuenv.mem, base.address(), end);
+    };
+
+    // Only planar formats provide U/V buffers. The other fields may contain guest scratch data.
+    const SceSize pixels = info.width * info.height;
+    const SceSize chroma = info.format == SCE_CAMERA_FORMAT_YUV420_PLANE ? pixels / 4
+        : info.format == SCE_CAMERA_FORMAT_YUV422_PLANE ? pixels / 2 : 0;
+    const SceSize bytes_per_pixel = (info.format == SCE_CAMERA_FORMAT_ARGB || info.format == SCE_CAMERA_FORMAT_ABGR) ? 4
+        : info.format == SCE_CAMERA_FORMAT_YUV422_PACKED ? 2 : 1;
+    const auto y = by_read ? pRead->pIBase : info.pIBase;
+    const SceSize y_size = std::min(by_read ? pRead->sizeIBase : info.sizeIBase, pixels * bytes_per_pixel);
+    if (!valid_buffer(y, y_size))
+        return RET_ERROR(SCE_CAMERA_ERROR_PARAM);
+    if (!chroma)
+        return camera.read(pRead, y.get(emuenv.mem), nullptr, nullptr, y_size, 0, 0);
+
+    const auto u = by_read ? pRead->pUBase : info.pUBase;
+    const auto v = by_read ? pRead->pVBase : info.pVBase;
+    const SceSize u_size = std::min(by_read ? pRead->sizeUBase : info.sizeUBase, chroma);
+    const SceSize v_size = std::min(by_read ? pRead->sizeVBase : info.sizeVBase, chroma);
+    if (!valid_buffer(u, u_size) || !valid_buffer(v, v_size))
+        return RET_ERROR(SCE_CAMERA_ERROR_PARAM);
+    return camera.read(pRead, y.get(emuenv.mem), u.get(emuenv.mem), v.get(emuenv.mem), y_size, u_size, v_size);
 }
 
 EXPORT(int, sceCameraIsActive, SceCameraDevice devnum) {
@@ -234,6 +239,7 @@ EXPORT(int, sceCameraIsActive, SceCameraDevice devnum) {
         return RET_ERROR(SCE_CAMERA_ERROR_NOT_MOUNTED);
     if (devnum != SCE_CAMERA_DEVICE_BACK && devnum != SCE_CAMERA_DEVICE_FRONT)
         return RET_ERROR(SCE_CAMERA_ERROR_PARAM);
+    const std::lock_guard lock(emuenv.camera.mutex);
     auto &camera = emuenv.camera.cameras[devnum];
     if (!camera.is_opened) {
         return RET_ERROR(SCE_CAMERA_ERROR_NOT_OPEN);
@@ -252,6 +258,7 @@ static int camera_get_attribute(EmuEnvState &emuenv, SceUID thread_id, const cha
         return RET_ERROR(SCE_CAMERA_ERROR_PARAM);
     if (!pValue)
         return RET_ERROR(SCE_CAMERA_ERROR_PARAM);
+    const std::lock_guard lock(emuenv.camera.mutex);
     auto &camera = emuenv.camera.cameras[devnum];
     if (!camera.is_opened)
         return RET_ERROR(SCE_CAMERA_ERROR_NOT_OPEN);
@@ -267,6 +274,7 @@ static int camera_set_attribute(EmuEnvState &emuenv, SceUID thread_id, const cha
         return RET_ERROR(SCE_CAMERA_ERROR_NOT_MOUNTED);
     if (devnum != SCE_CAMERA_DEVICE_BACK && devnum != SCE_CAMERA_DEVICE_FRONT)
         return RET_ERROR(SCE_CAMERA_ERROR_PARAM);
+    const std::lock_guard lock(emuenv.camera.mutex);
     auto &camera = emuenv.camera.cameras[devnum];
     if (!camera.is_opened)
         return RET_ERROR(SCE_CAMERA_ERROR_NOT_OPEN);

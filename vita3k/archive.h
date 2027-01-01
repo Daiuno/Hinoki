@@ -46,3 +46,5 @@ struct ContentInfo {
 
 std::vector<ContentInfo> install_archive(EmuEnvState &emuenv, const fs::path &archive_path, const std::function<void(ArchiveContents)> &progress_callback = nullptr, const ReinstallCallback &reinstall_callback = nullptr);
 uint32_t install_contents(EmuEnvState &emuenv, const fs::path &path);
+// Install exactly one staged title, without scanning nested content.
+bool install_game_folder(EmuEnvState &emuenv, const fs::path &path, std::string &error);

@@ -93,7 +93,12 @@ endif()
 if(IOS OR TVOS)
 	# iOS and tvOS: SDL's audio session never ducks other apps (0003) and never restarts audio while the app is
 	# off screen (0005)
-	foreach(SDL_IOS_PATCH_NAME 0003-sdl-no-duck-others.patch 0005-sdl-no-background-audio-restart.patch)
+	set(SDL_AUDIO_PATCHES 0003-sdl-no-duck-others.patch 0005-sdl-no-background-audio-restart.patch)
+	set(SDL_IOS_PATCHES ${SDL_AUDIO_PATCHES})
+	if(IOS AND NOT TVOS)
+		list(APPEND SDL_IOS_PATCHES 0007-sdl-ios-camera.patch)
+	endif()
+	foreach(SDL_IOS_PATCH_NAME IN LISTS SDL_IOS_PATCHES)
 		set(SDL_IOS_PATCH "${CMAKE_SOURCE_DIR}/vita3k/ios/patches/${SDL_IOS_PATCH_NAME}")
 		execute_process(COMMAND git apply --reverse --check "${SDL_IOS_PATCH}"
 			WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/sdl"
@@ -106,7 +111,7 @@ if(IOS OR TVOS)
 				# Upstream SDL moves around this function. If the Hinoki edit is already in the file,
 				# a context mismatch must not fail the tvOS configure or rewrite the iOS tree.
 				file(READ "${CMAKE_CURRENT_SOURCE_DIR}/sdl/src/audio/coreaudio/SDL_coreaudio.m" SDL_AUDIO_SRC)
-				if(SDL_AUDIO_SRC MATCHES "Hinoki:")
+				if(SDL_IOS_PATCH_NAME IN_LIST SDL_AUDIO_PATCHES AND SDL_AUDIO_SRC MATCHES "Hinoki:")
 					message(STATUS "${SDL_IOS_PATCH_NAME} already present in SDL")
 				else()
 					message(FATAL_ERROR "Could not apply ${SDL_IOS_PATCH} to external/sdl")
